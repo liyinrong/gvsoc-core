@@ -96,6 +96,7 @@ active_pc_trace_event(iss, "active_pc", ISS_REG_WIDTH, gv::Vcd_event_type_logica
         this->iss.stats.register_stat(&this->stat_instr,        "instr",        "Instructions executed");
         this->iss.stats.register_stat(&this->stat_fetch,        "fetch",        "Prefetch refills");
         this->iss.stats.register_stat(&this->stat_imiss,        "imiss",        "Instruction cache miss cycles");
+        this->iss.stats.register_stat(&this->stat_ld_stall,      "ld_stall",     "Cycles stalled on the LSU");
         this->iss.stats.register_stat(&this->stat_ld,           "ld",           "Memory loads executed");
         this->iss.stats.register_stat(&this->stat_st,           "st",           "Memory stores executed");
         this->iss.stats.register_stat(&this->stat_jump,         "jump",         "Unconditional jumps");

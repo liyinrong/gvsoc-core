@@ -73,6 +73,7 @@ bool Lsu::data_req_virtual(iss_insn_t *insn, iss_addr_t addr, int size, vp::IoRe
     if (this->io_req_denied || this->data_req(insn, addr, size, opcode, is_signed, reg, reg2))
     {
         this->iss.exec.insn_stall();
+        this->iss.timing.event_ld_stall_account();
         return true;
     }
 
@@ -91,6 +92,7 @@ bool Lsu::fence()
 
     this->pending_fence = true;
     this->iss.exec.insn_stall();
+        this->iss.timing.event_ld_stall_account();
     return true;
 }
 

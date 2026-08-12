@@ -118,6 +118,9 @@ public:
     virtual inline void event_cycle_disable();
     virtual inline void event_instr_account();
     virtual inline void event_fetch_account();
+    // One pulse per cycle an instruction is re-executed because the memory
+    // path would not take, or had not finished, the access -- RTL's stall_lsu.
+    virtual inline void event_ld_stall_account();
     virtual inline void event_imiss_account(int incr);
     virtual inline void event_imiss_start();
     virtual inline void event_imiss_stop();
@@ -211,6 +214,7 @@ protected:
     vp::StatScalar stat_instr;
     vp::StatScalar stat_fetch;
     vp::StatScalar stat_imiss;
+    vp::StatScalar stat_ld_stall;
     vp::StatScalar stat_ld;
     vp::StatScalar stat_st;
     vp::StatScalar stat_jump;

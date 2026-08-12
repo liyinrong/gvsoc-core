@@ -84,6 +84,16 @@ inline void Events::event_fetch_account()
 #endif
 }
 
+inline void Events::event_ld_stall_account()
+{
+    uint8_t one = 1, zero = 0;
+    this->event_ld_stall.dump(&one);
+    this->event_ld_stall.dump_next(&zero);
+#ifdef CONFIG_GVSOC_STATS_ACTIVE
+    if (this->stats_enabled) this->stat_ld_stall++;
+#endif
+}
+
 inline void Events::event_imiss_account(int incr)
 {
     uint8_t one = 1, zero = 0;
