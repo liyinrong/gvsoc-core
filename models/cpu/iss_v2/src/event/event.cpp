@@ -31,7 +31,8 @@ pc_trace_event(iss, "pc", ISS_REG_WIDTH, gv::Vcd_event_type_logical, "Program co
 event_cycles(iss, "event_cycles", 1, gv::Vcd_event_type_logical, "Active cycles. This indicates when the core is active. The core can be either executing an instruction or doing something else like handling a stall."),
 event_instr(iss, "event_instr", 1, gv::Vcd_event_type_logical, "Instructions. This indicates when the core is executing an instruction."),
 event_fetch(iss, "event_fetch", 1, gv::Vcd_event_type_logical, "Prefetch refills. This indicates when the core prefetcher generates a prefetch refill."),
-event_ld_stall(iss, "event_ld_stall", 1, gv::Vcd_event_type_logical, "Load data dependency stalls. This indicates when the core is blocked because an instruction tries to use the result of a load which is still pending."),
+event_ld_stall(iss, "event_ld_stall", 1, gv::Vcd_event_type_logical, "LSU stalls. This indicates when the core is blocked because the memory path refused the access or had not completed it (RTL stall_lsu). The wait for a pending load's *result* is event_raw_stall."),
+event_raw_stall(iss, "event_raw_stall", 1, gv::Vcd_event_type_logical, "Read-after-write stalls. This indicates when an instruction is held at dispatch because a source register is still marked busy in the scoreboard, typically waiting on an outstanding load (RTL stall_raw)."),
 event_jmp_stall(iss, "event_jmp_stall", 1, gv::Vcd_event_type_logical, "Jump stalls. This indicates when the core is stalled due to the flush required by a jump."),
 event_imiss(iss, "event_imiss", 1, gv::Vcd_event_type_logical, "Instruction cache misses. This indicates when the core is stalled waiting for the next instruction, for example when the prefetch buffer is being refilled."),
 event_ld(iss, "event_ld", 1, gv::Vcd_event_type_logical, "Load memory accesses. This indicates when the core is issuing a load request."),
@@ -97,6 +98,7 @@ active_pc_trace_event(iss, "active_pc", ISS_REG_WIDTH, gv::Vcd_event_type_logica
         this->iss.stats.register_stat(&this->stat_fetch,        "fetch",        "Prefetch refills");
         this->iss.stats.register_stat(&this->stat_imiss,        "imiss",        "Instruction cache miss cycles");
         this->iss.stats.register_stat(&this->stat_ld_stall,      "ld_stall",     "Cycles stalled on the LSU");
+        this->iss.stats.register_stat(&this->stat_raw_stall,     "raw_stall",    "Cycles stalled on a scoreboard dependency");
         this->iss.stats.register_stat(&this->stat_ld,           "ld",           "Memory loads executed");
         this->iss.stats.register_stat(&this->stat_st,           "st",           "Memory stores executed");
         this->iss.stats.register_stat(&this->stat_jump,         "jump",         "Unconditional jumps");
@@ -144,6 +146,7 @@ void Events::reset(bool active)
         this->event_cycles.dump((uint8_t *)&zero);
         this->event_instr.dump((uint8_t *)&zero);
         this->event_ld_stall.dump((uint8_t *)&zero);
+        this->event_raw_stall.dump((uint8_t *)&zero);
         this->event_jmp_stall.dump((uint8_t *)&zero);
         this->event_imiss.dump((uint8_t *)&zero);
         this->event_ld.dump((uint8_t *)&zero);
