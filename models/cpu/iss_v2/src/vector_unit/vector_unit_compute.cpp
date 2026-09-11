@@ -31,12 +31,24 @@ fsm_event(this, &VuCompute::fsm_handler)
     this->traces.new_trace_event_string("label", &this->event_label);
 }
 
+bool VuCompute::is_full()
+{
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    return this->insns.size() >= 2 || this->operation_full_cycle == this->vu.iss.clock.get_cycles();
+#else
+    return this->insns.size() == 4;
+#endif
+}
+
 void VuCompute::reset(bool active)
 {
     if (active)
     {
         uint8_t zero = 0;
         this->draining.clear();
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+        this->operation_full_cycle = -1;
+#endif
         this->event_active.event(&zero);
     }
 }
@@ -52,7 +64,13 @@ void VuCompute::enqueue_insn(PendingInsn *pending_insn)
     // Just push the instruction and let the FSM handle it if needed.
     // It is marked for execution in the next cycle so that the FSM does not handle it in this
     // cycle in case the FSM is already active
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // VFU and VSLDU each have one registered two-entry operation spill.
+    pending_insn->timestamp =
+        std::max<uint64_t>(pending_insn->timestamp, this->vu.iss.clock.get_cycles() + 1);
+#else
     pending_insn->timestamp++;
+#endif
     this->insns.push(pending_insn);
     this->fsm_event.enable();
 }
@@ -60,6 +78,10 @@ void VuCompute::enqueue_insn(PendingInsn *pending_insn)
 void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 {
     VuCompute *_this = (VuCompute *)__this;
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    if (_this->insns.size() >= 2)
+        _this->operation_full_cycle = _this->vu.iss.clock.get_cycles();
+#endif
 
     // Release the instructions which finished draining through the FPU
     // pipeline (plus their completion latency). Their scoreboard entry is

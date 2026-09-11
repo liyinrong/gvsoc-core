@@ -98,7 +98,7 @@ class VuCompute : public VuBlock
 public:
     VuCompute(Vu &vu, std::string name);
     void reset(bool active) override;
-    bool is_full() override { return this->insns.size() == 4; }
+    bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
 
 private:
@@ -124,6 +124,9 @@ private:
     // They do not block the issue of the next instruction; their
     // scoreboard entry is released once their timestamp has passed.
     std::vector<PendingInsn *> draining;
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    int64_t operation_full_cycle = -1;
+#endif
     // When the instruction is chained, this indicates the minimum cyclestamp where the instruction
     // can finished, based on operation duration.
     int64_t end_cyclestamp;

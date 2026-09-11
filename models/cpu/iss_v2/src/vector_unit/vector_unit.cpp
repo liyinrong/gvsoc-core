@@ -306,6 +306,10 @@ void Vu::insn_enqueue(InsnEntry *entry)
         else
         {
             this->stalled_insns.push(pending_insn);
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+            // Unit input space can reopen before any instruction retires.
+            this->fsm_event.enable();
+#endif
         }
     }
 }
@@ -647,15 +651,20 @@ static bool vsetvli_needs_drain(Iss *iss, iss_insn_t *insn)
 
 iss_reg_t Vu::vector_insn_stub_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
 {
+    bool dispatch_buffer_full = false;
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // spatz_controller.sv:260 has one fall-through input entry while an
+    // execution unit is blocked. Do not turn it into a four-entry queue.
+    dispatch_buffer_full = !iss->arch.vu.stalled_insns.empty();
+#endif
     // We stall the instruction if the ara queue is full, or if it is a
     // config-changing vsetvli and the queue is not empty (see
     // vsetvli_needs_drain): the vsetvli's csr update lands immediately and
     // would otherwise corrupt the queued ops that still read the old
     // configuration.
-    if (iss->arch.vu.queue_is_full() ||
-        (insn->decoder_item->u.insn.block_id == -1
-         && !iss->arch.vu.queue_is_empty()
-         && vsetvli_needs_drain(iss, insn)))
+    if (iss->arch.vu.queue_is_full() || dispatch_buffer_full ||
+        (insn->decoder_item->u.insn.block_id == -1 && !iss->arch.vu.queue_is_empty() &&
+         vsetvli_needs_drain(iss, insn)))
     {
         iss->exec.trace.msg(vp::Trace::LEVEL_TRACE, "%s queue is full (pc: 0x%lx)\n",
             iss->arch.vu.queue_is_full() ? "Ara" : "Core", pc);
