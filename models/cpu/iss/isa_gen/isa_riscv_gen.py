@@ -1090,6 +1090,10 @@ class RiscvIsa(Isa):
 
             with open(f'{full_name}.cpp.new', 'w') as isaFile:
                 with open(f'{full_name}.hpp.new', 'w') as isaFileHeader:
+                    # The compiler force-includes this header, but older CMake
+                    # scanners do not see --include. Keep the instruction table
+                    # dependent on its implementation headers as well.
+                    isaFile.write(f'#include "{self.get_header()}"\n')
                     Isa.gen(self, isaFile, isaFileHeader)
 
             if not os.path.exists(f'{full_name}.cpp') or \
