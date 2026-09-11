@@ -949,13 +949,11 @@ static inline iss_reg_t vmv_v_v_exec(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
 static inline iss_reg_t vmv_v_x_exec(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
 {
     unsigned int sewb = iss->vector.sewb;
-    uint64_t in = convert_scalar_to_vector(REG_GET(0), sewb * 8);
+    uint64_t in = convert_scalar_to_vector(RVV_REG_GET(0), sewb * 8);
     for (unsigned int i=VSTART; i<VEND; i++)
     {
-        if (velem_is_active(iss, i, UIM_GET(0)))
-        {
-            velem_set_value(iss, REG_OUT(0), i, sewb, in);
-        }
+        // vmv.v.x is unmasked; its format has no vm immediate to query.
+        velem_set_value(iss, REG_OUT(0), i, sewb, in);
     }
     return iss_insn_next(iss, insn, pc);
 }
