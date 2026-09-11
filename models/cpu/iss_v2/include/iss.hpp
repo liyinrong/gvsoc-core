@@ -101,6 +101,13 @@ private:
 
 };
 
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+// The generated ISA reaches the Spatz architecture through macro includes.
+// CMake 3.18's dependency scanner cannot follow those paths: keep an explicit
+// dependency on the embedded Vu layout for every Iss translation unit.
+#include <cpu/iss_v2/include/cores/vector_unit/vector_unit.hpp>
+#endif
+
 // Inline Regfile methods that need a complete Iss type (the scoreboard
 // stall hook reaches into iss.timing.event_scoreboard_stall). Pulled
 // in here, after Iss is fully defined, so every iss_v2 build picks up
