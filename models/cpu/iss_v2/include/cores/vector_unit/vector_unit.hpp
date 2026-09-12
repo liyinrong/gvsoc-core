@@ -199,10 +199,12 @@ public:
 
 private:
     struct VlsuReq;
+    void issue_burst(VuLsuPendingInsn &slot);
     void commit_loads();
     void pad_lanes();
     void drain_spills();
     bool request_released();
+    VlsuReq *allocate_word(VuLsuPendingInsn &slot, int port, uint64_t offset, int size);
     // Handler for internal FSM
     static void fsm_handler(vp::Block *__this, vp::ClockEvent *event);
     // Handler called when a load instruction starts to be processed, in order to initialize the FSM
@@ -325,10 +327,15 @@ private:
     std::vector<int64_t> port_issue_cycle;
     int64_t last_store_issue_cycle = -1;
     int64_t request_release_cycle = -1;
+    bool spatz_burst = false;
+    int spatz_max_burst_words = 1;
+    bool use_port0_burst = false;
     bool store_data_armed = false;
     int64_t store_data_ready_cycle = -1;
     bool load_state_switch = false;
     int64_t load_state_ready_cycle = -1;
+    VlsuReq *allocating_burst = nullptr;
+    std::vector<int> reserved_rows;
     std::vector<int> padding_left;
     std::vector<int64_t> rob_pop_cycle;
     std::vector<int64_t> rob_allocation_cycle;
@@ -366,6 +373,11 @@ private:
     struct VlsuReq
     {
         vp::IoReq req;
+        // A burst parent owns the request only; each real word has its own
+        // descriptor/ROB slot, and returned beat objects are allocator-owned.
+        std::vector<VlsuReq *> words;
+        uint64_t address = 0;
+        uint64_t offset = 0;
         uint8_t *destination = nullptr;
         // Copy of the vector elements to be stored. The register file is read when the
         // request is sent, but the request is only applied when it reaches the target,
