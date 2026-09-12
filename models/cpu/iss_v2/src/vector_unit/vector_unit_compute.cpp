@@ -29,6 +29,9 @@ fsm_event(this, &VuCompute::fsm_handler)
     this->traces.new_trace_event("active", &this->event_active, 1);
     this->traces.new_trace_event("pc", &this->event_pc, 64);
     this->traces.new_trace_event_string("label", &this->event_label);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    this->is_vfu = name == "vfpu";
+#endif
 }
 
 bool VuCompute::is_full()
@@ -51,6 +54,8 @@ void VuCompute::reset(bool active)
 #endif
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
         this->writebacks.clear();
+        this->running_fpu = false;
+        this->fpu_drain_until = 0;
 #endif
         this->event_active.event(&zero);
     }
@@ -87,6 +92,7 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 #endif
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
     auto cycle = _this->vu.iss.clock.get_cycles();
+    bool pipeline_busy = !_this->writebacks.empty() || !_this->draining.empty();
     while (!_this->writebacks.empty() && _this->writebacks.front().ready_cycle <= cycle)
     {
         auto *pending = _this->writebacks.front().insn;
@@ -96,6 +102,8 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         _this->writebacks.pop_front();
         pending->vrf_writes_pending--;
         pending->vrf_words_written++;
+        if (_this->is_vfu && insn->desc->fpu_lat_class != 0)
+            _this->fpu_drain_until = cycle + 2; // Registered fpu_busy_q (spatz_vfu.sv:351).
         bool pulse = !insn->desc->elem_rate_shift || !(pending->vrf_words_written & 1);
         _this->vu.vrf_write(pending, pulse);
         break; // One accepted VRF word per execution unit per cycle.
@@ -140,7 +148,13 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
         int chunk_size = _this->vu.nb_lanes * _this->vu.lane_width;
+        bool switching = _this->is_vfu && ((insn->desc->fpu_lat_class != 0) != _this->running_fpu);
+        if (switching && !pipeline_busy && (!_this->running_fpu || cycle >= _this->fpu_drain_until))
+            _this->running_fpu = insn->desc->fpu_lat_class != 0;
+        // spatz_vfu.sv:277-304: drain the old datapath, then take one
+        // registered mode-change edge. This can overlap operand waiting.
         bool ready =
+            !switching &&
             _this->vu.insn_ready(pending_insn, pending_insn->nb_bytes_done + chunk_size, false) &&
             _this->vu.vrf_ready(pending_insn) &&
             _this->writebacks.size() < size_t(pending_insn->pipeline_latency + 2);

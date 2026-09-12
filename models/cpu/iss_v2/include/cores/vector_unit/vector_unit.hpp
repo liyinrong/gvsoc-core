@@ -135,6 +135,9 @@ private:
         int64_t ready_cycle;
     };
     std::deque<Writeback> writebacks;
+    bool is_vfu = false;
+    bool running_fpu = false;
+    int64_t fpu_drain_until = 0;
 #endif
     // When the instruction is chained, this indicates the minimum cyclestamp where the instruction
     // can finished, based on operation duration.
