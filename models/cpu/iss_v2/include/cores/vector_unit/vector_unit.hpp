@@ -417,6 +417,21 @@ private:
         std::vector<VlsuReq *> words;
     };
     std::deque<LoadCommit> load_commits;
+    struct StoreWord
+    {
+        uint64_t offset;
+        int id;
+        int64_t ready_cycle;
+        std::vector<uint8_t> data;
+    };
+    std::vector<std::deque<StoreWord>> store_words;
+    std::vector<int> store_available;
+    bool buffered_store = false;
+    int next_store_row = 0;
+    int64_t last_store_read_cycle = -1;
+    bool store_buffers_empty() const;
+    void read_store_row(VuLsuPendingInsn &slot);
+
     // Requests, allocated on demand and recycled once their response is received. The
     // pool puts no limit on the number of outstanding bursts, like RTL where the number
     // of loads is limited by the ROB and the number of stores by nothing. A deque keeps
@@ -660,6 +675,21 @@ private:
         std::vector<VlsuReq *> words;
     };
     std::deque<LoadCommit> load_commits;
+    struct StoreWord
+    {
+        uint64_t offset;
+        int id;
+        int64_t ready_cycle;
+        std::vector<uint8_t> data;
+    };
+    std::vector<std::deque<StoreWord>> store_words;
+    std::vector<int> store_available;
+    bool buffered_store = false;
+    int next_store_row = 0;
+    int64_t last_store_read_cycle = -1;
+    bool store_buffers_empty() const;
+    void read_store_row(VuLsuPendingInsn &slot);
+
     // Requests, allocated on demand and recycled once their response is received. The
     // pool puts no limit on the number of outstanding bursts, like RTL where the number
     // of loads is limited by the ROB and the number of stores by nothing. A deque keeps

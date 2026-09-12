@@ -90,6 +90,8 @@ event_label(*this, "label", 0, gv::Vcd_event_type_string)
     this->rob_pop_cycle.resize(nb_ports, -1);
     this->rob_allocation_cycle.resize(nb_ports, -1);
     this->rob_available.resize(nb_ports, nb_outstanding_reqs);
+    this->store_words.resize(nb_ports);
+    this->store_available.resize(nb_ports, nb_outstanding_reqs);
     for (int i=0; i<nb_ports; i++)
     {
         this->rob[i].resize(nb_outstanding_reqs);
@@ -147,6 +149,11 @@ void VuLsu::reset(bool active)
         this->last_store_issue_cycle = -1;
         this->request_release_cycle = -1;
         this->load_commits.clear();
+        for (auto &words : this->store_words)
+            words.clear();
+        this->buffered_store = false;
+        this->next_store_row = 0;
+        this->last_store_read_cycle = -1;
         this->started = false;
         this->prev_is_write = false;
 
@@ -293,13 +300,17 @@ void VuLsu::handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stri
     this->reg_indexed = reg_indexed;
     this->burst_size = do_stride || reg_indexed != -1 ? elem_size : this->vu.lane_width;
     this->remaining_size = this->pending_size;
+    this->buffered_store = is_write && !do_stride && reg_indexed == -1 && this->vstart == 0 &&
+                           (insn->opcode & (1u << 25)) &&
+                           this->pending_addr % this->vu.lane_width == 0;
+    this->next_store_row = 0;
     int words = (this->pending_size + this->burst_size - 1) / this->burst_size;
     int rows = (words + this->nb_ports - 1) / this->nb_ports;
     for (int p = 0; p < this->nb_ports; p++)
     {
         this->port_burst[p] = 0;
         int share = words > p ? (words - p + this->nb_ports - 1) / this->nb_ports : 0;
-        this->padding_left[p] = rows - share;
+        this->padding_left[p] = this->buffered_store ? 0 : rows - share;
     }
 
     VuLsuPendingInsn &slot = this->insns[this->insn_first_waiting];
@@ -607,6 +618,14 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     for (int p = 0; p < _this->nb_ports; ++p)
     {
         _this->rob_available[p] = _this->rob[p].size() - _this->rob_count[p];
+        auto &words = _this->store_words[p];
+        _this->store_available[p] = _this->rob[p].size() - words.size();
+        if (!words.empty() && words.front().data.empty() &&
+            words.front().ready_cycle <= _this->vu.iss.clock.get_cycles())
+        {
+            _this->rob_first[p] = (words.front().id + 1) % _this->rob[p].size();
+            words.pop_front();
+        }
     }
 
     while (!_this->load_commits.empty() &&
@@ -725,8 +744,15 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             // already paid at enqueue, and the output-request edge is now an explicit spill. Loads
             // have no additional fixed startup stage between them.
             ((void (*)(VuLsu *, iss_insn_t *))insn->decoder_item->u.insn.block_handler)(_this, insn);
+            // Buffered unit stores already model the VRF read response and
+            // output spill separately. Only commit metadata/busy startup is
+            // left here (spatz_vlsu.sv:565,756); charging the old three-cycle
+            // store latency again delays an idle store by two cycles and
+            // inserts an extra cycle between consecutive local stores.
             pending_insn->timestamp =
-                _this->vu.iss.clock.get_cycles() + (load ? 0 : insn->latency);
+                _this->vu.iss.clock.get_cycles() + (load                    ? 0
+                                                    : _this->buffered_store ? 1
+                                                                            : insn->latency);
             _this->insn_ongoing = _this->insn_first_waiting;
             _this->insn_first_waiting = (_this->insn_first_waiting + 1) % VuLsu::queue_size;
             _this->nb_waiting_insn--;
@@ -750,6 +776,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             // Loads do not wait for each other, their bursts being issued independently
             // of the commit queue.
             phase_ready = _this->nb_pending_stores == 0;
+            phase_ready &= _this->store_buffers_empty();
 
             if (_this->load_state_switch)
             {
@@ -769,12 +796,13 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             {
                 phase_ready &= _this->rob_count[i] == 0;
             }
-            if (phase_ready && !_this->store_data_armed)
+            if (!_this->buffered_store && phase_ready && !_this->store_data_armed)
             {
                 _this->store_data_armed = true;
                 _this->store_data_ready_cycle = _this->vu.iss.clock.get_cycles() + 1;
             }
-            phase_ready &= _this->store_data_armed && _this->store_data_ready_cycle <=
+            if (!_this->buffered_store)
+                phase_ready &= _this->store_data_armed && _this->store_data_ready_cycle <=
                                                               _this->vu.iss.clock.get_cycles();
         }
     }
@@ -797,6 +825,8 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             _this->event_pc.event((uint8_t *)&insn->addr);
         }
 
+        if (_this->buffered_store)
+            _this->read_store_row(slot);
 
             for (int i = 0; i < _this->nb_ports; i++)
             {
@@ -807,7 +837,8 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 // A full spill cannot accept on the cycle it first drains.
                 if (_this->request_spills[i].size() < 2 &&
                     _this->spill_block_cycle[i] != _this->vu.iss.clock.get_cycles() &&
-                    _this->rob_allocation_cycle[i] != _this->vu.iss.clock.get_cycles())
+                    (_this->buffered_store ||
+                     _this->rob_allocation_cycle[i] != _this->vu.iss.clock.get_cycles()))
                 {
                     // Narrow loads may allocate every ROB entry. The separate
                     // two-free-ID condition applies to padding, not real loads
@@ -826,8 +857,18 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     uint64_t size =
                         std::min((uint64_t)_this->burst_size, _this->pending_size - req_offset);
 
+                    if (_this->buffered_store)
+                    {
+                        const auto &words = _this->store_words[i];
+                        if (words.empty() ||
+                            words.front().ready_cycle > _this->vu.iss.clock.get_cycles())
+                            continue;
+                        vp_assert(words.front().offset == req_offset, &_this->trace,
+                                  "Store data read out of order\n");
+                    }
+
                     // The producer must have committed the elements this burst reads
-                    if (_this->pending_is_write &&
+                    if (_this->pending_is_write && !_this->buffered_store &&
                         !_this->vu.insn_ready(pending_insn, req_offset + size))
                     {
                         continue;
@@ -892,18 +933,30 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                         // The vector register file is read now. Send a copy of the
                         // elements since the request is only applied when it reaches
                         // the target, when the register may have been overwritten.
-                        vlsu_req->data.assign(velem, velem + size);
+                        if (_this->buffered_store)
+                            vlsu_req->data = _this->store_words[i].front().data;
+                        else
+                            vlsu_req->data.assign(velem, velem + size);
                         req_data = vlsu_req->data.data();
 
                         _this->nb_pending_stores++;
                         // No argument stack in io_v2: the back-link travels in
                         // the initiator field.
                         req->initiator = (void *)vlsu_req;
-                        req->burst_id = _this->rob_next[i];
-                        _this->rob_next[i] =
-                            (_this->rob_next[i] + 1) % _this->rob[i].size();
-                        _this->rob_first[i] = _this->rob_next[i];
-                        _this->rob_allocation_cycle[i] = _this->vu.iss.clock.get_cycles();
+                        if (_this->buffered_store)
+                        {
+                            req->burst_id = _this->store_words[i].front().id;
+                            _this->rob_first[i] = (req->burst_id + 1) % _this->rob[i].size();
+                            _this->store_words[i].pop_front();
+                        }
+                        else
+                        {
+                            req->burst_id = _this->rob_next[i];
+                            _this->rob_next[i] =
+                                (_this->rob_next[i] + 1) % _this->rob[i].size();
+                            _this->rob_first[i] = _this->rob_next[i];
+                            _this->rob_allocation_cycle[i] = _this->vu.iss.clock.get_cycles();
+                        }
                     }
                     else
                     {
@@ -1009,9 +1062,44 @@ void VuLsu::pad_lanes()
     }
 }
 
+bool VuLsu::store_buffers_empty() const
+{
+    return std::all_of(store_words.begin(), store_words.end(),
+                       [](const auto &q) { return q.empty(); });
+}
 
+void VuLsu::read_store_row(VuLsuPendingInsn &slot)
+{
+    auto cycle = vu.iss.clock.get_cycles();
+    int row_bytes = nb_ports * vu.lane_width;
+    uint64_t offset = uint64_t(next_store_row) * row_bytes;
+    if (offset >= pending_size || last_store_read_cycle == cycle ||
+        !std::all_of(store_available.begin(), store_available.end(), [](int n) { return n > 0; }) ||
+        !vu.insn_ready(slot.insn, std::min<uint64_t>(pending_size, offset + row_bytes), false) ||
+        !vu.vrf_ready(slot.insn))
+        return;
 
+    // spatz_vlsu.sv:1605: one VRF read fills all lane ROBs together. The
+    // registered words may issue from the next edge, independently per lane.
+    for (int p = 0; p < nb_ports; ++p)
+    {
+        uint64_t word_offset = offset + p * vu.lane_width;
+        int id = rob_next[p];
+        StoreWord word{word_offset, id, cycle + 1, {}};
+        if (word_offset < pending_size)
+        {
+            int size = std::min<uint64_t>(vu.lane_width, pending_size - word_offset);
+            word.data.assign(pending_velem + word_offset, pending_velem + word_offset + size);
+        }
+        store_words[p].push_back(std::move(word));
+        store_available[p]--;
+        rob_next[p] = (id + 1) % rob[p].size();
+        rob_allocation_cycle[p] = cycle;
+    }
 
+    next_store_row++;
+    last_store_read_cycle = cycle;
+}
 
 
 
