@@ -163,6 +163,7 @@ public:
     // Bursts of the operation not yet committed to the vector register file. Loads
     // only: store bursts commit one by one on their response.
     int nb_remaining_bursts;
+    int64_t last_store_response_cycle = -1;
 };
 
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
@@ -199,6 +200,7 @@ public:
 private:
     struct VlsuReq;
     void commit_loads();
+    void pad_lanes();
     void drain_spills();
     bool request_released();
     // Handler for internal FSM
@@ -325,6 +327,9 @@ private:
     int64_t request_release_cycle = -1;
     bool store_data_armed = false;
     int64_t store_data_ready_cycle = -1;
+    bool load_state_switch = false;
+    int64_t load_state_ready_cycle = -1;
+    std::vector<int> padding_left;
     std::vector<int64_t> rob_pop_cycle;
     std::vector<int64_t> rob_allocation_cycle;
     std::vector<int> rob_available;
@@ -390,6 +395,7 @@ private:
 
         // If the response is valid
         bool valid = false;
+        bool dummy = false;
         int64_t ready_cycle = 0;
 
         // Request itself
@@ -439,6 +445,7 @@ public:
 private:
     struct VlsuReq;
     void commit_loads();
+    void pad_lanes();
     void drain_spills();
     bool request_released();
     // Handler for internal FSM
@@ -563,6 +570,9 @@ private:
     int64_t request_release_cycle = -1;
     bool store_data_armed = false;
     int64_t store_data_ready_cycle = -1;
+    bool load_state_switch = false;
+    int64_t load_state_ready_cycle = -1;
+    std::vector<int> padding_left;
     std::vector<int64_t> rob_pop_cycle;
     std::vector<int64_t> rob_allocation_cycle;
     std::vector<int> rob_available;
@@ -628,6 +638,7 @@ private:
 
         // If the response is valid
         bool valid = false;
+        bool dummy = false;
         int64_t ready_cycle = 0;
 
         // Request itself

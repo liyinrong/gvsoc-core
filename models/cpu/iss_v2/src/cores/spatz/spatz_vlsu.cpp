@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cpu/iss_v2/include/cores/vector_unit/vector_unit.hpp>
 #include <cstring>
 
@@ -66,6 +67,7 @@ event_label(*this, "label", 0, gv::Vcd_event_type_string)
     this->request_spills.resize(nb_ports);
     this->spill_block_cycle.resize(nb_ports, -1);
     this->port_issue_cycle.resize(nb_ports, -1);
+    this->padding_left.resize(nb_ports);
     this->rob_pop_cycle.resize(nb_ports, -1);
     this->rob_allocation_cycle.resize(nb_ports, -1);
     this->rob_available.resize(nb_ports, nb_outstanding_reqs);
@@ -84,6 +86,9 @@ bool VuLsu::request_released()
     auto cycle = vu.iss.clock.get_cycles();
     if (remaining_size != 0 || cycle < request_release_cycle || last_store_issue_cycle == cycle)
         return false;
+    for (int n : padding_left)
+        if (n)
+            return false;
     for (const auto &spill : request_spills)
         for (const auto &entry : spill)
             if (entry.request->get_is_write())
@@ -146,6 +151,7 @@ void VuLsu::reset(bool active)
             this->request_spills[i].clear();
             this->spill_block_cycle[i] = -1;
             this->port_issue_cycle[i] = -1;
+            this->padding_left[i] = 0;
             this->rob_pop_cycle[i] = -1;
             this->rob_allocation_cycle[i] = -1;
             this->rob_available[i] = nb_outstanding_reqs;
@@ -191,6 +197,7 @@ void VuLsu::enqueue_insn(PendingInsn *pending_insn)
     slot.nb_pending_bursts = 0;
     slot.done = false;
     slot.nb_remaining_bursts = 0;
+    slot.last_store_response_cycle = -1;
     this->nb_pending_insn.inc(1);
     this->nb_waiting_insn++;
 
@@ -267,9 +274,13 @@ void VuLsu::handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stri
     this->reg_indexed = reg_indexed;
     this->burst_size = do_stride || reg_indexed != -1 ? elem_size : this->vu.lane_width;
     this->remaining_size = this->pending_size;
+    int words = (this->pending_size + this->burst_size - 1) / this->burst_size;
+    int rows = (words + this->nb_ports - 1) / this->nb_ports;
     for (int p = 0; p < this->nb_ports; p++)
     {
         this->port_burst[p] = 0;
+        int share = words > p ? (words - p + this->nb_ports - 1) / this->nb_ports : 0;
+        this->padding_left[p] = rows - share;
     }
 
     VuLsuPendingInsn &slot = this->insns[this->insn_first_waiting];
@@ -278,6 +289,8 @@ void VuLsu::handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stri
     slot.nb_remaining_bursts = is_write ?
         0 : (this->pending_size + this->burst_size - 1) / this->burst_size;
 
+    this->load_state_switch = this->prev_is_write && !is_write;
+    this->load_state_ready_cycle = -1;
     // The request-counter/operation-queue handoff separates consecutive
     // loads by one edge. Load/store mode changes are modeled at the commit
     // head below, rather than as absolute 7/3-cycle offsets from old issue.
@@ -403,6 +416,7 @@ void VuLsu::burst_done(vp::IoReq *req)
         _this->vu.exec_insn_chunk(insn, pending_insn, store_req->vstart,
             store_req->vstart + store_req->nb_elem, store_req->nb_elem);
         slot->nb_pending_bursts--;
+        slot->last_store_response_cycle = this->vu.iss.clock.get_cycles();
         _this->nb_pending_stores--;
 
         _this->trace.msg("Retiring store request (req: %p, pending insn bursts: %d)\n",
@@ -437,6 +451,19 @@ void VuLsu::commit_loads()
 {
     auto *_this = this;
     auto cycle = this->vu.iss.clock.get_cycles();
+    // Dummies advance an ordered head without a memory response or VRF write.
+    for (int p = 0; p < nb_ports; ++p)
+    {
+        auto &head = rob[p][rob_first[p]];
+        if (head.allocated && head.dummy && head.ready_cycle <= cycle && rob_pop_cycle[p] != cycle)
+        {
+            head.allocated = false;
+            rob_first[p] = (rob_first[p] + 1) % rob[p].size();
+            rob_count[p]--;
+            rob_pop_cycle[p] = cycle;
+
+        }
+    }
     // Two entries in the VRF output spill plus one coalescing register. A
     // scoreboard-blocked write must eventually backpressure the ROBs.
     if (last_commit_cycle == cycle || cycle < load_counter_ready_cycle || load_commits.size() >= 3)
@@ -459,7 +486,7 @@ void VuLsu::commit_loads()
             while (nb_ready < group_size)
             {
                 VlsuRobEntry &entry = _this->rob[nb_ready][_this->rob_first[nb_ready]];
-                if (!entry.allocated || !entry.valid || entry.ready_cycle > cycle ||
+                if (!entry.allocated || !entry.valid || entry.dummy || entry.ready_cycle > cycle ||
                     rob_pop_cycle[nb_ready] == cycle || entry.req->slot != &slot)
                 {
                     break;
@@ -578,7 +605,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         _this->burst_done(req);
     }
     _this->commit_loads();
-
+    _this->pad_lanes();
     _this->drain_spills();
 
     // In case nothing is on-going, disable the FSM
@@ -603,11 +630,13 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     // - if the current on-going instruction finished issuing all requests i.e. _this->remaining_size == 0;
     // - if the first waiting instruction past its enqueue cycle,
     // - and is ready dependency-wise.
+    bool padding_done = std::all_of(_this->padding_left.begin(), _this->padding_left.end(),
+                                    [](int count) { return count == 0; });
     bool store_spill_empty = _this->last_store_issue_cycle != _this->vu.iss.clock.get_cycles();
     for (const auto &spill : _this->request_spills)
         for (const auto &entry : spill)
             store_spill_empty &= !entry.request->get_is_write();
-    if (_this->nb_waiting_insn > 0 && _this->remaining_size == 0 &&
+    if (_this->nb_waiting_insn > 0 && _this->remaining_size == 0 && padding_done &&
         store_spill_empty && _this->request_released())
     {
         VuLsuPendingInsn &slot = _this->insns[_this->insn_first_waiting];
@@ -670,10 +699,20 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             // of the commit queue.
             phase_ready = _this->nb_pending_stores == 0;
 
+            if (_this->load_state_switch)
+            {
+                phase_ready &= _this->insn_first == _this->insn_ongoing;
+                if (phase_ready && _this->load_state_ready_cycle < 0)
+                    _this->load_state_ready_cycle = _this->vu.iss.clock.get_cycles() + 1;
+                phase_ready &= _this->load_state_ready_cycle >= 0 &&
+                               _this->load_state_ready_cycle <= _this->vu.iss.clock.get_cycles();
+            }
+
             if (_this->pending_is_write)
             {
                 // The store VRF reader belongs to the head of the commit
                 // queue. Capture its first row before issuing it from the ROB.
+                phase_ready &= _this->insn_first == _this->insn_ongoing;
             for (int i = 0; i < _this->nb_ports; i++)
             {
                 phase_ready &= _this->rob_count[i] == 0;
@@ -718,7 +757,9 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     _this->spill_block_cycle[i] != _this->vu.iss.clock.get_cycles() &&
                     _this->rob_allocation_cycle[i] != _this->vu.iss.clock.get_cycles())
                 {
-                    // A real load may allocate every ROB entry.
+                    // Narrow loads may allocate every ROB entry. The separate
+                    // two-free-ID condition applies to padding, not real loads
+                    // (reorder_buffer.sv:112,121; spatz_vlsu.sv:1549,1587).
                     if (!_this->pending_is_write && _this->rob_available[i] == 0)
                     {
                         continue;
@@ -823,6 +864,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                         rob_entry.rob_id = rob_id;
                         rob_entry.allocated = true;
                         rob_entry.valid = false;
+                        rob_entry.dummy = false;
                         rob_entry.req = vlsu_req;
 
                         req->arg_push((void *)&rob_entry);
@@ -841,7 +883,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     _this->burst_issued(req, i);
                 }
             }
-
+            _this->pad_lanes();
         }
     }
 
@@ -852,7 +894,17 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     {
         VuLsuPendingInsn &slot = _this->insns[_this->insn_first];
         PendingInsn *pending_insn = slot.insn;
+        auto *retiring_insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
+        bool retiring_store = retiring_insn->decoder_item->u.insn.block_handler ==
+                                  (void *)&VuLsu::handle_insn_store ||
+                              retiring_insn->decoder_item->u.insn.block_handler ==
+                                  (void *)&VuLsu::handle_insn_store_strided ||
+                              retiring_insn->decoder_item->u.insn.block_handler ==
+                                  (void *)&VuLsu::handle_insn_store_indexed;
         if (slot.done && slot.nb_pending_bursts == 0 &&
+            (!retiring_store || _this->nb_pending_stores == 0) &&
+            (!retiring_store ||
+             slot.last_store_response_cycle < _this->vu.iss.clock.get_cycles()) &&
             pending_insn->timestamp <= _this->vu.iss.clock.get_cycles())
         {
             _this->event_label.dump_highz_next();
@@ -869,7 +921,35 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 
 
 
+void VuLsu::pad_lanes()
+{
+    if (!started || pending_size == 0 || nb_pending_insn.get() == 0)
+        return;
+    int words = (pending_size + burst_size - 1) / burst_size;
+    for (int p = 0; p < nb_ports; ++p)
+    {
+        int share = words > p ? (words - p + nb_ports - 1) / nb_ports : 0;
+        // The ordinary padding arm uses id_valid_o (two free IDs), unlike
+        // a real single-word request, which only checks full_o.
+        if (padding_left[p] && port_burst[p] >= share && rob_available[p] >= 2 &&
+            rob_allocation_cycle[p] != vu.iss.clock.get_cycles())
+        {
+            int id = rob_next[p];
+            auto &entry = rob[p][id];
+            entry = VlsuRobEntry();
+            entry.port = p;
+            entry.rob_id = id;
+            entry.allocated = entry.valid = entry.dummy = true;
+            entry.ready_cycle = vu.iss.clock.get_cycles() + 1;
+            rob_next[p] = (id + 1) % rob[p].size();
+            rob_count[p]++;
+            rob_available[p]--;
+            rob_allocation_cycle[p] = vu.iss.clock.get_cycles();
+            padding_left[p]--;
 
+        }
+    }
+}
 
 
 
