@@ -130,6 +130,9 @@ PendingInsn *Vu::pending_insn_alloc(InsnEntry *entry)
     pending_insn->valid = true;
     pending_insn->entry = entry;
     pending_insn->nb_bytes_done = 0;
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    pending_insn->vrf_writes_pending = 0;
+#endif
 
     iss_insn_t *insn = this->iss.exec.get_insn(entry);
     // Chaining is controlled per instruction through the chaining factors:

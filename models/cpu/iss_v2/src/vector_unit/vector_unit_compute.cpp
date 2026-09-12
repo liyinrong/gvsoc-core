@@ -89,7 +89,11 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     // behind them.
     for (auto it = _this->draining.begin(); it != _this->draining.end();)
     {
-        if ((*it)->timestamp <= _this->vu.iss.clock.get_cycles())
+        if ((*it)->timestamp <= _this->vu.iss.clock.get_cycles()
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+            && (*it)->vrf_writes_pending == 0
+#endif
+        )
         {
             // Notify vu so that it removes it from the pending instructions and updates the
             // scoreboard

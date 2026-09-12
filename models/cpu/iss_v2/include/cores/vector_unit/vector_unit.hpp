@@ -76,6 +76,9 @@ public:
     // drained (the release also gates WAW/WAR, which the RTL frees
     // per-word).
     int64_t chain_release_cycle;
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    int vrf_writes_pending = 0;
+#endif
 };
 
 // This represents a generic HW block where vector instructions can be forwarded
