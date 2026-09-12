@@ -49,6 +49,9 @@ void VuCompute::reset(bool active)
 #ifdef CONFIG_GVSOC_ISS_USE_SPATZ
         this->operation_full_cycle = -1;
 #endif
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        this->writebacks.clear();
+#endif
         this->event_active.event(&zero);
     }
 }
@@ -81,6 +84,22 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 #ifdef CONFIG_GVSOC_ISS_USE_SPATZ
     if (_this->insns.size() >= 2)
         _this->operation_full_cycle = _this->vu.iss.clock.get_cycles();
+#endif
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    auto cycle = _this->vu.iss.clock.get_cycles();
+    while (!_this->writebacks.empty() && _this->writebacks.front().ready_cycle <= cycle)
+    {
+        auto *pending = _this->writebacks.front().insn;
+        if (!_this->vu.vrf_ready(pending))
+            break;
+        auto *insn = _this->vu.iss.exec.get_insn(pending->entry);
+        _this->writebacks.pop_front();
+        pending->vrf_writes_pending--;
+        pending->vrf_words_written++;
+        bool pulse = !insn->desc->elem_rate_shift || !(pending->vrf_words_written & 1);
+        _this->vu.vrf_write(pending, pulse);
+        break; // One accepted VRF word per execution unit per cycle.
+    }
 #endif
 
     // Release the instructions which finished draining through the FPU
@@ -119,7 +138,15 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     {
         PendingInsn *pending_insn = _this->insns.front();
         iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        int chunk_size = _this->vu.nb_lanes * _this->vu.lane_width;
+        bool ready =
+            _this->vu.insn_ready(pending_insn, pending_insn->nb_bytes_done + chunk_size, false) &&
+            _this->vu.vrf_ready(pending_insn) &&
+            _this->writebacks.size() < size_t(pending_insn->pipeline_latency + 2);
+#else
         bool ready= _this->vu.insn_ready(pending_insn);
+#endif
 
         _this->trace.msg(vp::Trace::LEVEL_TRACE, "Check ready (pc: 0x%lx, id: %d, ready: %d)\n",
             insn->addr, pending_insn->id, ready);
@@ -175,17 +202,23 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 _this->vstart + nb_elem_per_cycle);
 
             _this->vu.insn_commit(pending_insn, nb_elem_per_cycle * _this->vu.iss.vector.sewb);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+            if (insn->sb_out_vreg_mask && (pending_insn->out_can_be_chained ||
+                                           pending_insn->nb_bytes_done >= _this->total_size))
+            {
+                _this->writebacks.push_back(
+                    {pending_insn, cycle + pending_insn->pipeline_latency + 1});
+                pending_insn->vrf_writes_pending++;
+            }
+#endif
 
             if (pending_insn->nb_bytes_done >= _this->total_size)
             {
                 // All chunks executed: the instruction completes without
                 // blocking the issue of the next instruction in the block.
-                // The FPU pipeline drain is not added to the scoreboard
-                // release: the release also gates WAW/WAR consumers and the
-                // queue slot retirement, which the RTL frees at commit time
-                // — the drain is only visible to RAW consumers, carried by
-                // the chaining gate through pipeline_latency,
-                // commit_done_cycle and chain_release_cycle.
+                // This frees operation-queue space. On Spatz,
+                // pending VRF writes still hold architectural retirement;
+                // timestamp also preserves the instruction's nominal floor.
                 _this->insns.pop();
                 pending_insn->commit_done_cycle = _this->vu.iss.clock.get_cycles();
                 pending_insn->timestamp = _this->vu.iss.clock.get_cycles() +

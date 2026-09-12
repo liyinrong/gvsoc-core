@@ -401,6 +401,7 @@ void VuLsu::data_response(vp::Block *__this, vp::IoReq *req)
             // Only the group's own elements are reported, so a consumer never reads
             // elements still in flight on another port.
             _this->vu.insn_commit(pending_insn, committed_size);
+            _this->vu.vrf_write(pending_insn);
 
             _this->trace.msg("Committing load bursts (id: %d, nb_bursts: %d, pending insn bursts: %d)\n",
                 pending_insn->id, group_size, slot.nb_pending_bursts);

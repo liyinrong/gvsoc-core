@@ -56,28 +56,26 @@ public:
     // instruction (not when it was enqueued/queued). -1 until then. Used to
     // measure per-label execution duration up to Vu::insn_end.
     int64_t exec_start_cycle;
-    // FPU pipeline depth of this instruction (cycles between an operand
-    // word entering the unit and its result word being written), derived
-    // at issue time from the fpu_lat_class and the effective element
-    // width. Dependent instructions trail this many extra cycles behind
-    // (chaining gate) and the scoreboard entry is released this many
-    // cycles after the last chunk, without blocking the issue of the
-    // next instruction in the block.
+    // FPnew pipeline depth, derived from fpu_lat_class and effective element
+    // width. Spatz adds the common result-transfer edge and holds
+    // the scoreboard entry until the queued writes are accepted.
     int pipeline_latency;
     // Cycle at which the last chunk of this instruction was executed
-    // (all bytes committed), -1 while still executing. Used by the
+    // (all operands processed), -1 while still executing. Used by the
     // chaining gate to time the consumer's trailing chunks against the
     // producer's pipeline drain instead of its scoreboard release.
     int64_t commit_done_cycle;
     // Earliest cycle at which this instruction may execute its next chunk,
     // accumulated from the pipeline drain of its (possibly already
     // released) input dependencies. Carried on the consumer because the
-    // scoreboard entry of the producer is released before its pipeline has
-    // drained (the release also gates WAW/WAR, which the RTL frees
-    // per-word).
+    // original cumulative-progress chaining model. The Spatz VRF
+    // gate additionally follows actual write pulses and registered clearing.
     int64_t chain_release_cycle;
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
     int vrf_writes_pending = 0;
+    int vrf_words_written = 0;
+    uint64_t vrf_released_deps = 0;
+    int64_t vrf_release_cycle = -1;
 #endif
 };
 
@@ -129,6 +127,14 @@ private:
     std::vector<PendingInsn *> draining;
 #ifdef CONFIG_GVSOC_ISS_USE_SPATZ
     int64_t operation_full_cycle = -1;
+#endif
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    struct Writeback
+    {
+        PendingInsn *insn;
+        int64_t ready_cycle;
+    };
+    std::deque<Writeback> writebacks;
 #endif
     // When the instruction is chained, this indicates the minimum cyclestamp where the instruction
     // can finished, based on operation duration.
@@ -713,7 +719,12 @@ public:
     bool insn_ready(PendingInsn *insn);
     // Same, for an instruction about to read the elements up to next_read rather than
     // the chunk after the ones it already processed.
-    bool insn_ready(PendingInsn *insn, int next_read);
+    bool insn_ready(PendingInsn *insn, int next_read, bool check_output = true);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    bool vrf_ready(PendingInsn *insn);
+    void vrf_write(PendingInsn *insn, bool pulse = true);
+    void vrf_tick();
+#endif
     // Called by the ISS to offload an instruction to vu. The instruction is pushed to the queue
     // of pending instruction, analyzed, and push to a processing block for executing once
     // dependencies are resolved. Can be called only when queue is not full.
@@ -798,6 +809,11 @@ private:
     std::vector<uint64_t> insns_out_deps;
     uint64_t writing_insns[32];
     uint64_t reading_insns[32];
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    int64_t vrf_cycle = -1;
+    uint64_t vrf_writes = 0;
+    uint64_t vrf_previous_writes = 0;
+#endif
     int insn_latency;
 
 #ifdef CONFIG_GVSOC_STATS_ACTIVE

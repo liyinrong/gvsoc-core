@@ -102,6 +102,10 @@ void Vu::reset(bool active)
     {
         this->nb_pending_vaccess = 0;
         this->nb_pending_vstore = 0;
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        this->vrf_cycle = -1;
+        this->vrf_writes = this->vrf_previous_writes = 0;
+#endif
 
         this->insn_id_table = (1 << this->queue_size) - 1;
 
@@ -132,6 +136,9 @@ PendingInsn *Vu::pending_insn_alloc(InsnEntry *entry)
     pending_insn->nb_bytes_done = 0;
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
     pending_insn->vrf_writes_pending = 0;
+    pending_insn->vrf_words_written = 0;
+    pending_insn->vrf_released_deps = 0;
+    pending_insn->vrf_release_cycle = -1;
 #endif
 
     iss_insn_t *insn = this->iss.exec.get_insn(entry);
@@ -376,6 +383,16 @@ void Vu::insn_end(PendingInsn *pending_insn)
     // Clear this instruction in other instructions dependencies
     for (int i=0; i<this->queue_size; i++)
     {
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        // The RTL clears scoreboard_q on the edge after the response.
+        auto &consumer = this->pending_insns[i];
+        auto cycle = this->iss.clock.get_cycles();
+        if (consumer.vrf_release_cycle != cycle)
+            consumer.vrf_released_deps = 0;
+        consumer.vrf_release_cycle = cycle;
+        consumer.vrf_released_deps |=
+            (this->insns_in_deps[i] | this->insns_out_deps[i]) & (uint64_t(1) << pending_insn->id);
+#endif
         this->insns_in_deps[i] &= ~(1 << pending_insn->id);
         this->insns_out_deps[i] &= ~(1 << pending_insn->id);
     }
@@ -476,10 +493,42 @@ bool Vu::insn_ready(PendingInsn *insn)
     return this->insn_ready(insn, insn->nb_bytes_done + chunk_size);
 }
 
-bool Vu::insn_ready(PendingInsn *insn, int next_read)
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+void Vu::vrf_tick()
+{
+    auto cycle = this->iss.clock.get_cycles();
+    if (this->vrf_cycle != cycle)
+    {
+        this->vrf_previous_writes = this->vrf_cycle == cycle - 1 ? this->vrf_writes : 0;
+        this->vrf_cycle = cycle;
+        this->vrf_writes = 0;
+    }
+}
+
+bool Vu::vrf_ready(PendingInsn *insn)
+{
+    this->vrf_tick();
+    uint64_t deps = this->insns_in_deps[insn->id] | this->insns_out_deps[insn->id];
+    if (insn->vrf_release_cycle == this->vrf_cycle)
+        deps |= insn->vrf_released_deps;
+    // spatz_controller.sv:395-419: every dependency must have written on
+    // the previous cycle. Risky consumers wait until their dependencies clear.
+    return deps == 0 || (insn->in_can_be_chained && (deps & ~this->vrf_previous_writes) == 0);
+}
+
+void Vu::vrf_write(PendingInsn *insn, bool pulse)
+{
+    this->vrf_tick();
+    if (pulse)
+        this->vrf_writes |= uint64_t(1) << insn->id;
+
+}
+#endif
+
+bool Vu::insn_ready(PendingInsn *insn, int next_read, bool check_output)
 {
     // WAW and WAR deps cannot be chained and are blocking
-    if (this->insns_out_deps[insn->id] != 0)
+    if (check_output && this->insns_out_deps[insn->id] != 0)
     {
         this->trace.msg(vp::Trace::LEVEL_TRACE, "Instruction output dependency (id: %d, deps: 0x%x)\n",
             insn->id, this->insns_out_deps[insn->id]);
