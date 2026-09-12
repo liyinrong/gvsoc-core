@@ -1254,9 +1254,12 @@ void VuLsu::issue_burst(VuLsuPendingInsn &slot)
                                 [rows](int n) { return n == rows; });
     if (!reserved)
     {
+        bool block = rows > 1 && count == spatz_max_burst_words;
+        for (int p = 0; p < nb_ports; ++p)
+            block &= reserved_rows[p] == 0 && rob_available[p] >= rows;
         for (int p = 0; p < nb_ports; ++p)
         {
-            int n = 1;
+            int n = block ? rows : 1;
             while (n-- && reserved_rows[p] < rows && rob_available[p] > 0)
             {
                 int k = reserved_rows[p] * nb_ports + p;
