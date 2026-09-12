@@ -171,8 +171,7 @@ public:
 
 // Block processing load/store vector instructions, io_v2 variant.
 //
-// Functionally mirrors the v1 ``VuLsu`` (same FSM, same instruction handling)
-// but talks to the TCDM through master ports built on ``vp/itf/io_v2.hpp``:
+// Uses per-lane ROBs and separate request and commit state with io-v2 ports:
 // status codes are ``IO_REQ_DONE``/``GRANTED``/``DENIED``, error reporting
 // rides on the response status (``IO_RESP_OK``/``IO_RESP_INVALID``), and the
 // retry/resp callbacks are mandatory (passed at port construction time).
@@ -193,11 +192,15 @@ public:
     void reset(bool active) override;
     void start() override;
     VuLsu(Vu &vu, Iss &iss);
-    bool is_full() override { return this->nb_pending_insn.get() == VuLsu::queue_size; }
+    bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
     void isa_init() override;
 
 private:
+    struct VlsuReq;
+    void commit_loads();
+    void drain_spills();
+    bool request_released();
     // Handler for internal FSM
     static void fsm_handler(vp::Block *__this, vp::ClockEvent *event);
     // Handler called when a load instruction starts to be processed, in order to initialize the FSM
@@ -219,7 +222,8 @@ private:
     // initialize the FSM for a write burst
     static void handle_insn_store_indexed(VuLsu *vlsu, iss_insn_t *insn);
 
-    void handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stride=false, iss_reg_t stride=0, int reg_indexed=-1);
+    void handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stride = false,
+                       iss_reg_t stride = 0, int reg_indexed = -1);
 
     // io_v2 master callbacks — pure ready/valid signal (no request) on retry,
     // and response notification on resp.
@@ -309,12 +313,29 @@ private:
     // signal. io_v2 requires the re-issue to happen inside the retry callback,
     // so the request itself must be kept, not just the stalled flag.
     std::vector<vp::IoReq *> denied_reqs;
+    struct SpillRequest
+    {
+        vp::IoReq *request;
+        int64_t ready_cycle;
+    };
+    std::vector<std::deque<SpillRequest>> request_spills;
+    std::vector<int64_t> spill_block_cycle;
+    std::vector<int64_t> port_issue_cycle;
+    int64_t last_store_issue_cycle = -1;
+    int64_t request_release_cycle = -1;
+    bool store_data_armed = false;
+    int64_t store_data_ready_cycle = -1;
+    std::vector<int64_t> rob_pop_cycle;
+    std::vector<int64_t> rob_allocation_cycle;
+    std::vector<int> rob_available;
+    int64_t last_commit_cycle = -1;
+    int64_t load_counter_ready_cycle = 0;
 
     // Instruction currently active in the VLSU. pending_insn->timestamp is reused across phases:
     // 1. as an enqueue-cycle guard, 2. as the request issuing start time after instruction latency,
-    // and 3. for memory-response/retirement timing. Keeping this index separate from insn_first_waiting
-    // makes the phase explicit and prevents queued instructions from consuming their instruction latency
-    // before they become active.
+    // and 3. for memory-response/retirement timing. Keeping this index separate from
+    // insn_first_waiting makes the phase explicit and prevents queued instructions from consuming
+    // their instruction latency before they become active.
     int insn_ongoing;
     // Bursts which have been handled synchronously with a delay. There are hold here until their
     // delay has elapsed
@@ -340,6 +361,7 @@ private:
     struct VlsuReq
     {
         vp::IoReq req;
+        uint8_t *destination = nullptr;
         // Copy of the vector elements to be stored. The register file is read when the
         // request is sent, but the request is only applied when it reaches the target,
         // when a younger instruction may already have overwritten the register. Unused
@@ -368,6 +390,7 @@ private:
 
         // If the response is valid
         bool valid = false;
+        int64_t ready_cycle = 0;
 
         // Request itself
         VlsuReq *req = nullptr;
@@ -382,6 +405,12 @@ private:
     // Number of allocated entries in the ROB for each port
     std::vector<int> rob_count;
 
+    struct LoadCommit
+    {
+        uint64_t cycle;
+        std::vector<VlsuReq *> words;
+    };
+    std::deque<LoadCommit> load_commits;
     // Requests, allocated on demand and recycled once their response is received. The
     // pool puts no limit on the number of outstanding bursts, like RTL where the number
     // of loads is limited by the ROB and the number of stores by nothing. A deque keeps
@@ -395,7 +424,7 @@ private:
 
 #else
 
-// Block processing load/store vector instructions
+// Spatz word-interleaved VLSU with io-v1 transport.
 class VuLsu : public VuBlock
 {
 public:
@@ -403,11 +432,15 @@ public:
     void reset(bool active) override;
     void start() override;
     VuLsu(Vu &vu, Iss &iss);
-    bool is_full() override { return this->nb_pending_insn.get() == VuLsu::queue_size; }
+    bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
     void isa_init() override;
 
 private:
+    struct VlsuReq;
+    void commit_loads();
+    void drain_spills();
+    bool request_released();
     // Handler for internal FSM
     static void fsm_handler(vp::Block *__this, vp::ClockEvent *event);
     // Handler called when a load instruction starts to be processed, in order to initialize the FSM
@@ -429,12 +462,22 @@ private:
     // initialize the FSM for a write burst
     static void handle_insn_store_indexed(VuLsu *vlsu, iss_insn_t *insn);
 
-    void handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stride=false, iss_reg_t stride=0, int reg_indexed=-1);
+    void handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stride = false,
+                       iss_reg_t stride = 0, int reg_indexed = -1);
 
-    // Handler for asynchronous burst grants
+    // io-v1 grant and completion callbacks.
     static void data_grant(vp::Block *__this, vp::IoReq *req);
-    // Handler for asynchronous burst responses
     static void data_response(vp::Block *__this, vp::IoReq *req);
+
+    // Advance the issue bookkeeping of a burst submitted to its port. denied_reqs
+    // models the RTL output spill, so a denied burst has already left the
+    // instruction and advances at submission, not when its retry succeeds.
+    void burst_issued(vp::IoReq *req, int port);
+    // Called when a request completes with OK: complete it now or
+    // push it to the delayed-bursts queue for get_full_latency() cycles.
+    void handle_done(vp::IoReq *req);
+    // Terminate one burst: commit its elements to the VRF and retire it.
+    void burst_done(vp::IoReq *req);
 
     // Number of instruction that can be enqueued at the same time
     static constexpr int queue_size = 4;
@@ -464,8 +507,8 @@ private:
     iss_addr_t pending_addr;
     // Total size of the current load/store operation, fixed during execution
     iss_addr_t pending_size;
-    // Burst size of the current operation: one element for a strided or indexed
-    // access, one lane otherwise.
+    // Size of one burst of the current load/store operation. One element for a strided
+    // or indexed operation, one lane otherwise.
     iss_addr_t burst_size;
     // Remaining size of the current load/store operation
     iss_addr_t remaining_size;
@@ -501,16 +544,36 @@ private:
     int vstart;
 
     // Independent static issue: global burst k belongs to port k % nb_ports.
-    // Each port keeps only its accepted-burst count and DENIED state; burst
-    // count/size are derived from the immutable transfer size and access mode.
+    // Each port keeps only its submitted-burst count and DENIED state; burst
+    // count/size derive from the transfer size and access mode.
     std::vector<int> port_burst;
     std::vector<bool> port_stalled;
+    // Per-port request denied by the downstream and waiting for its grant
+    // callback. Keep its spill occupied until downstream accepts it.
+    std::vector<vp::IoReq *> denied_reqs;
+    struct SpillRequest
+    {
+        vp::IoReq *request;
+        int64_t ready_cycle;
+    };
+    std::vector<std::deque<SpillRequest>> request_spills;
+    std::vector<int64_t> spill_block_cycle;
+    std::vector<int64_t> port_issue_cycle;
+    int64_t last_store_issue_cycle = -1;
+    int64_t request_release_cycle = -1;
+    bool store_data_armed = false;
+    int64_t store_data_ready_cycle = -1;
+    std::vector<int64_t> rob_pop_cycle;
+    std::vector<int64_t> rob_allocation_cycle;
+    std::vector<int> rob_available;
+    int64_t last_commit_cycle = -1;
+    int64_t load_counter_ready_cycle = 0;
 
     // Instruction currently active in the VLSU. pending_insn->timestamp is reused across phases:
     // 1. as an enqueue-cycle guard, 2. as the request issuing start time after instruction latency,
-    // and 3. for memory-response/retirement timing. Keeping this index separate from insn_first_waiting
-    // makes the phase explicit and prevents queued instructions from consuming their instruction latency
-    // before they become active.
+    // and 3. for memory-response/retirement timing. Keeping this index separate from
+    // insn_first_waiting makes the phase explicit and prevents queued instructions from consuming
+    // their instruction latency before they become active.
     int insn_ongoing;
     // Bursts which have been handled synchronously with a delay. There are hold here until their
     // delay has elapsed
@@ -536,6 +599,7 @@ private:
     struct VlsuReq
     {
         vp::IoReq req;
+        uint8_t *destination = nullptr;
         // Copy of the vector elements to be stored. The register file is read when the
         // request is sent, but the request is only applied when it reaches the target,
         // when a younger instruction may already have overwritten the register. Unused
@@ -564,6 +628,7 @@ private:
 
         // If the response is valid
         bool valid = false;
+        int64_t ready_cycle = 0;
 
         // Request itself
         VlsuReq *req = nullptr;
@@ -578,6 +643,12 @@ private:
     // Number of allocated entries in the ROB for each port
     std::vector<int> rob_count;
 
+    struct LoadCommit
+    {
+        uint64_t cycle;
+        std::vector<VlsuReq *> words;
+    };
+    std::deque<LoadCommit> load_commits;
     // Requests, allocated on demand and recycled once their response is received. The
     // pool puts no limit on the number of outstanding bursts, like RTL where the number
     // of loads is limited by the ROB and the number of stores by nothing. A deque keeps

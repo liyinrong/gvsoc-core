@@ -15,9 +15,9 @@
  */
 
 /*
- * io_v2 variant of the Spatz vector LSU. Derived from the v1 model in
- * spatz_vlsu.cpp so the timing model stays identical; only the IO plumbing
- * follows io_v2 semantics:
+ * io_v2 Spatz vector LSU, synchronized with TeraNoC's upstream VLSU.
+ * It models both narrow requests and eligible port-0 load bursts. IO ownership
+ * and callbacks follow io_v2 semantics:
  *
  *   - master ports are vp::IoMaster from <vp/itf/io_v2.hpp>, retry/resp
  *     callbacks passed at construction (muxed variant so one pair of callbacks
@@ -32,7 +32,9 @@
  *     callback performed happens at submission instead (see burst_issued).
  */
 
+#include <algorithm>
 #include <cpu/iss_v2/include/cores/vector_unit/vector_unit.hpp>
+#include <cstring>
 
 VuLsu::VuLsu(Vu &vu, Iss &iss)
 : VuBlock(&vu, "vlsu"), vu(vu),
@@ -49,7 +51,6 @@ event_label(*this, "label", 0, gv::Vcd_event_type_string)
 
     int nb_ports = iss.get_js_config()->get_child_int("vu/nb_ports");
     this->nb_ports = nb_ports;
-
     this->event_addr.resize(nb_ports);
     this->event_size.resize(nb_ports);
     this->event_is_write.resize(nb_ports);
@@ -82,6 +83,12 @@ event_label(*this, "label", 0, gv::Vcd_event_type_string)
     this->port_burst.resize(nb_ports);
     this->port_stalled.resize(nb_ports);
     this->denied_reqs.resize(nb_ports);
+    this->request_spills.resize(nb_ports);
+    this->spill_block_cycle.resize(nb_ports, -1);
+    this->port_issue_cycle.resize(nb_ports, -1);
+    this->rob_pop_cycle.resize(nb_ports, -1);
+    this->rob_allocation_cycle.resize(nb_ports, -1);
+    this->rob_available.resize(nb_ports, nb_outstanding_reqs);
     for (int i=0; i<nb_ports; i++)
     {
         this->rob[i].resize(nb_outstanding_reqs);
@@ -90,6 +97,26 @@ event_label(*this, "label", 0, gv::Vcd_event_type_string)
 
 void VuLsu::start()
 {
+}
+
+bool VuLsu::request_released()
+{
+    auto cycle = vu.iss.clock.get_cycles();
+    if (remaining_size != 0 || cycle < request_release_cycle || last_store_issue_cycle == cycle)
+        return false;
+    for (const auto &spill : request_spills)
+        for (const auto &entry : spill)
+            if (entry.request->get_is_write())
+                return false;
+    return true;
+}
+
+bool VuLsu::is_full()
+{
+    // Four architectural/commit entries, but only two operation-spill
+    // entries. The active request-side instruction occupies one of those two.
+    int request_entries = nb_waiting_insn + (request_released() ? 0 : 1);
+    return nb_pending_insn.get() == queue_size || request_entries >= 2;
 }
 
 void VuLsu::reset(bool active)
@@ -111,6 +138,13 @@ void VuLsu::reset(bool active)
         this->pending_size = 0;
         this->remaining_size = 0;
         this->insn_ongoing = 0;
+        this->last_commit_cycle = -1;
+        this->load_counter_ready_cycle = 0;
+        this->last_store_issue_cycle = -1;
+        this->request_release_cycle = -1;
+        this->load_commits.clear();
+        this->started = false;
+        this->prev_is_write = false;
 
         for (VuLsuPendingInsn &slot : this->insns)
         {
@@ -129,6 +163,12 @@ void VuLsu::reset(bool active)
             this->port_burst[i] = 0;
             this->port_stalled[i] = false;
             this->denied_reqs[i] = nullptr;
+            this->request_spills[i].clear();
+            this->spill_block_cycle[i] = -1;
+            this->port_issue_cycle[i] = -1;
+            this->rob_pop_cycle[i] = -1;
+            this->rob_allocation_cycle[i] = -1;
+            this->rob_available[i] = nb_outstanding_reqs;
 
             for (int j=0; j<nb_outstanding_reqs; j++)
             {
@@ -167,6 +207,7 @@ void VuLsu::enqueue_insn(PendingInsn *pending_insn)
     VuLsuPendingInsn &slot = this->insns[this->insn_last];
     this->insn_last = (this->insn_last + 1) % VuLsu::queue_size;
     slot.insn = pending_insn;
+    slot.enqueue_cycle = this->vu.iss.clock.get_cycles();
     slot.nb_pending_bursts = 0;
     slot.done = false;
     slot.nb_remaining_bursts = 0;
@@ -257,15 +298,18 @@ void VuLsu::handle_access(iss_insn_t *insn, bool is_write, int reg, bool do_stri
     slot.nb_remaining_bursts = is_write ?
         0 : (this->pending_size + this->burst_size - 1) / this->burst_size;
 
-    // ON RTL, it takes some time to switch from one instruction to another, and more if it is from
-    // load to store, probably due to latency to write to regfile.
+    // The request-counter/operation-queue handoff separates consecutive
+    // loads by one edge. Load/store mode changes are modeled at the commit
+    // head below, rather than as absolute 7/3-cycle offsets from old issue.
     if (this->op_timestamp != -1)
     {
-        this->op_timestamp += this->prev_is_write != is_write ? (is_write ? 7 : 3) : (is_write ? 0 : 1);
+        this->op_timestamp += !this->prev_is_write && !is_write ? 1 : 0;
     }
 
     this->prev_is_write = is_write;
     this->started = false;
+    this->store_data_armed = false;
+
 }
 
 void VuLsu::handle_insn_load(VuLsu *_this, iss_insn_t *insn)
@@ -286,8 +330,9 @@ void VuLsu::burst_issued(vp::IoReq *req, int port)
 {
     uint64_t size = req->get_size();
     // A store is described by its request, a load by the ROB entry tracking it
-    VlsuReq *vlsu_req = req->get_is_write() ?
-        (VlsuReq *)req->initiator : ((VlsuRobEntry *)req->initiator)->req;
+    VlsuReq *vlsu_req = req->get_is_write()
+                            ? (VlsuReq *)req->initiator
+                            : ((VlsuRobEntry *)req->initiator)->req;
     VuLsuPendingInsn *slot = vlsu_req->slot;
 
     this->port_burst[port]++;
@@ -305,6 +350,9 @@ void VuLsu::burst_issued(vp::IoReq *req, int port)
 
         // Mark the instruction done once all bursts have been issued.
         slot->done = true;
+        // The final counter value is registered, then the operation spill
+        // advances. This is independent of load response/VRF completion.
+        this->request_release_cycle = this->vu.iss.clock.get_cycles() + 2;
     }
 }
 
@@ -334,6 +382,12 @@ void VuLsu::port_retry_muxed(vp::Block *__this, int id, vp::IoRetryChannel)
     // and may already belong to the next instruction.
     _this->denied_reqs[id] = nullptr;
     _this->port_stalled[id] = false;
+    if (_this->request_spills[id].size() == 2)
+        _this->spill_block_cycle[id] = _this->vu.iss.clock.get_cycles();
+    _this->request_spills[id].pop_front();
+    _this->port_issue_cycle[id] = _this->vu.iss.clock.get_cycles();
+    if (req->get_is_write())
+        _this->last_store_issue_cycle = _this->vu.iss.clock.get_cycles();
 
     if (err == vp::IO_REQ_DONE)
     {
@@ -423,8 +477,23 @@ void VuLsu::burst_done(vp::IoReq *req)
 
     // We just received the response to one of the requests, set valid=True
     _this->rob[rob_entry->port][rob_entry->rob_id].valid = true;
+    _this->rob[rob_entry->port][rob_entry->rob_id].ready_cycle =
+        this->vu.iss.clock.get_cycles() + 1;
 
     _this->trace.msg("Received data response (req: %p)\n", req);
+
+    // ROB heads are consumed by the clocked FSM, never opportunistically
+    // from a response callback. Admission must observe pre-edge occupancy.
+}
+
+void VuLsu::commit_loads()
+{
+    auto *_this = this;
+    auto cycle = this->vu.iss.clock.get_cycles();
+    // Two entries in the VRF output spill plus one coalescing register. A
+    // scoreboard-blocked write must eventually backpressure the ROBs.
+    if (last_commit_cycle == cycle || cycle < load_counter_ready_cycle || load_commits.size() >= 3)
+        return;
 
     // This response may have completed a group the register file is waiting for, on
     // this instruction or on a younger one. An instruction reaches the ROB heads only
@@ -443,7 +512,8 @@ void VuLsu::burst_done(vp::IoReq *req)
             while (nb_ready < group_size)
             {
                 VlsuRobEntry &entry = _this->rob[nb_ready][_this->rob_first[nb_ready]];
-                if (!entry.allocated || !entry.valid || entry.req->slot != &slot)
+                if (!entry.allocated || !entry.valid || entry.ready_cycle > cycle ||
+                    rob_pop_cycle[nb_ready] == cycle || entry.req->slot != &slot)
                 {
                     break;
                 }
@@ -458,33 +528,43 @@ void VuLsu::burst_done(vp::IoReq *req)
             PendingInsn *pending_insn = slot.insn;
             iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
             int committed_size = 0;
+            LoadCommit commit{uint64_t(cycle + 2), {}};
 
             for (int j = 0; j < group_size; j++)
             {
                 VlsuRobEntry &entry = _this->rob[j][_this->rob_first[j]];
                 VlsuReq *load_req = entry.req;
 
-                _this->vu.exec_insn_chunk(insn, pending_insn, load_req->vstart,
-                    load_req->vstart + load_req->nb_elem, load_req->nb_elem);
                 committed_size += load_req->req.get_size();
+                commit.words.push_back(load_req);
 
                 entry.allocated = false;
-                slot.nb_pending_bursts--;
-                _this->reqs_free.push_back(load_req);
                 _this->rob_count[j]--;
                 _this->rob_first[j] = (_this->rob_first[j] + 1) % _this->rob[j].size();
+                _this->rob_pop_cycle[j] = cycle;
             }
 
             slot.nb_remaining_bursts -= group_size;
+            if (slot.nb_remaining_bursts == 0)
+            {
+                // The final pop updates commit_finished_q. On the next
+                // edge the RTL pops the commit metadata and reloads the
+                // counters; the following instruction can pop after that
+                // edge (spatz_vlsu.sv:614,734,1102).
+                this->load_counter_ready_cycle = cycle + 2;
+            }
 
             // Notify the committed elements, which may start a chained instruction.
             // Only the group's own elements are reported, so a consumer never reads
             // elements still in flight on another port.
-            _this->vu.insn_commit(pending_insn, committed_size);
-            _this->vu.vrf_write(pending_insn);
+            // RTL has a VRF spill register followed by the coalescing register
+            // (spatz_vlsu.sv:918,939); chaining observes their output.
+            this->load_commits.push_back(std::move(commit));
+            this->last_commit_cycle = cycle;
 
             _this->trace.msg("Committing load bursts (id: %d, nb_bursts: %d, pending insn bursts: %d)\n",
                 pending_insn->id, group_size, slot.nb_pending_bursts);
+            return; // One VRF input row per cycle across all instructions.
         }
 
         // A younger instruction owns the ROB heads only once this one is fully done.
@@ -498,6 +578,49 @@ void VuLsu::burst_done(vp::IoReq *req)
 void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 {
     VuLsu *_this = (VuLsu *)__this;
+    for (int p = 0; p < _this->nb_ports; ++p)
+    {
+        _this->rob_available[p] = _this->rob[p].size() - _this->rob_count[p];
+    }
+
+    while (!_this->load_commits.empty() &&
+           _this->load_commits.front().cycle <= _this->vu.iss.clock.get_cycles())
+    {
+        auto *pending_head = _this->load_commits.front().words.front()->slot->insn;
+        if (!_this->vu.vrf_ready(pending_head))
+            break;
+        auto commit = std::move(_this->load_commits.front());
+        _this->load_commits.pop_front();
+        int bytes = 0;
+        PendingInsn *pending = commit.words.front()->slot->insn;
+        for (auto *word : commit.words)
+        {
+            auto *insn = _this->vu.iss.exec.get_insn(pending->entry);
+            if (insn->opcode & (1u << 25))
+            {
+                std::memcpy(word->destination, word->data.data(), word->req.get_size());
+            }
+            else
+            {
+                int elem_bytes = word->req.get_size() / word->nb_elem;
+                for (int elem = 0; elem < word->nb_elem; ++elem)
+                {
+                    int index = word->vstart + elem;
+                    if ((_this->vu.iss.vector.vregs[0][index / 8] >> (index % 8)) & 1)
+                        std::memcpy(word->destination + elem * elem_bytes,
+                                    word->data.data() + elem * elem_bytes, elem_bytes);
+                }
+            }
+            _this->vu.exec_insn_chunk(insn, pending, word->vstart, word->vstart + word->nb_elem,
+                                      word->nb_elem);
+            bytes += word->req.get_size();
+            word->slot->nb_pending_bursts--;
+            _this->reqs_free.push_back(word);
+        }
+        _this->vu.insn_commit(pending, bytes);
+        _this->vu.vrf_write(pending);
+        break; // The VRF accepts one row per cycle, including after a stall.
+    }
 
     // Check if any synchronous delayed burst need to be terminated
     while (!_this->delayed_bursts.empty() &&
@@ -507,6 +630,9 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         _this->delayed_bursts.pop();
         _this->burst_done(req);
     }
+    _this->commit_loads();
+
+    _this->drain_spills();
 
     // In case nothing is on-going, disable the FSM
     if (_this->nb_pending_insn.get() == 0)
@@ -530,15 +656,31 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     // - if the current on-going instruction finished issuing all requests i.e. _this->remaining_size == 0;
     // - if the first waiting instruction past its enqueue cycle,
     // - and is ready dependency-wise.
-    if (_this->nb_waiting_insn > 0 && _this->remaining_size == 0)
+    bool store_spill_empty = _this->last_store_issue_cycle != _this->vu.iss.clock.get_cycles();
+    for (const auto &spill : _this->request_spills)
+        for (const auto &entry : spill)
+            store_spill_empty &= !entry.request->get_is_write();
+    if (_this->nb_waiting_insn > 0 && _this->remaining_size == 0 &&
+        store_spill_empty && _this->request_released())
     {
         VuLsuPendingInsn &slot = _this->insns[_this->insn_first_waiting];
         PendingInsn *pending_insn = slot.insn;
         iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
 
-        if (pending_insn->timestamp <= _this->vu.iss.clock.get_cycles() && _this->vu.insn_ready(pending_insn))
+        // The RTL can fetch a load into its ROB while an older instruction
+        // still reads/writes the destination register (spatz_vlsu.sv:212).
+        // Only actual VRF writes wait for those output dependencies.
+        bool load = insn->decoder_item->u.insn.tags[ISA_TAG_VLOAD_ID];
+        bool unit_store =
+            insn->decoder_item->u.insn.block_handler == (void *)&VuLsu::handle_insn_store;
+        bool operands_ready =
+            unit_store || _this->vu.insn_ready(pending_insn,
+                                               pending_insn->nb_bytes_done +
+                                                   _this->vu.nb_lanes * _this->vu.lane_width,
+                                               !load);
+        if (pending_insn->timestamp <= _this->vu.iss.clock.get_cycles() && operands_ready)
         {
-            
+
 #ifdef CONFIG_GVSOC_STATS_ACTIVE
         // Instruction leaves the waiting queue and its memory op is set up:
         // real execution starts now, stamped for the per-label duration
@@ -548,18 +690,19 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 pending_insn->exec_start_cycle = _this->vu.iss.clock.get_cycles();
             }
 #endif
-            
-            // If so, it becomes the on-going instruction and gets armed with the allowed start of its request issuing phase
-            // according to its instruction latency. 
-            // Only the active on-going instruction may consume instruction latency.
-            pending_insn->timestamp = _this->vu.iss.clock.get_cycles() + insn->latency;
+
+            // If so, it becomes the on-going instruction and gets armed with the allowed start of
+            // its request issuing phase according to its instruction latency. Only the active
+            // on-going instruction may consume instruction latency. The operation-queue edge is
+            // already paid at enqueue, and the output-request edge is now an explicit spill. Loads
+            // have no additional fixed startup stage between them.
             ((void (*)(VuLsu *, iss_insn_t *))insn->decoder_item->u.insn.block_handler)(_this, insn);
+            pending_insn->timestamp =
+                _this->vu.iss.clock.get_cycles() + (load ? 0 : insn->latency);
             _this->insn_ongoing = _this->insn_first_waiting;
             _this->insn_first_waiting = (_this->insn_first_waiting + 1) % VuLsu::queue_size;
             _this->nb_waiting_insn--;
         }
-        
-        
     }
 
     if (_this->remaining_size && _this->op_timestamp <= _this->vu.iss.clock.get_cycles())
@@ -582,42 +725,54 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 
             if (_this->pending_is_write)
             {
-                for (int i = 0; i < _this->nb_ports; i++)
-                {
-                    phase_ready &= _this->rob_count[i] == 0;
-                }
+                // The store VRF reader belongs to the head of the commit
+                // queue. Capture its first row before issuing it from the ROB.
+            for (int i = 0; i < _this->nb_ports; i++)
+            {
+                phase_ready &= _this->rob_count[i] == 0;
             }
+            if (phase_ready && !_this->store_data_armed)
+            {
+                _this->store_data_armed = true;
+                _this->store_data_ready_cycle = _this->vu.iss.clock.get_cycles() + 1;
+            }
+            phase_ready &= _this->store_data_armed && _this->store_data_ready_cycle <=
+                                                              _this->vu.iss.clock.get_cycles();
+        }
+    }
+
+    // If the on-going instruction is ready and its instruction latency has elapsed,
+    // try to send requests to available ports. A store reads the register file once
+    // per burst, so it is checked burst by burst, at the elements that burst reads.
+    if (phase_ready && pending_insn->timestamp <= _this->vu.iss.clock.get_cycles() &&
+        (_this->pending_is_write ||
+         _this->vu.insn_ready(
+             pending_insn,
+             pending_insn->nb_bytes_done + _this->vu.nb_lanes * _this->vu.lane_width, false)))
+    {
+        iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
+
+        if (!_this->started)
+        {
+            _this->started = true;
+            _this->event_label.dump(insn->desc->label);
+            _this->event_pc.event((uint8_t *)&insn->addr);
         }
 
-        // If the on-going instruction is ready and its instruction latency has elapsed,
-        // try to send requests to available ports. A store reads the register file once
-        // per burst, so it is checked burst by burst, at the elements that burst reads.
-        if (phase_ready && pending_insn->timestamp <= _this->vu.iss.clock.get_cycles() &&
-            (_this->pending_is_write || _this->vu.insn_ready(pending_insn)))
-        {
-            iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
-
-            if (!_this->started)
-            {
-                _this->started = true;
-                _this->event_label.dump(insn->desc->label);
-                _this->event_pc.event((uint8_t *)&insn->addr);
-            }
 
             for (int i = 0; i < _this->nb_ports; i++)
             {
-                if (_this->remaining_size == 0) break;
+                if (_this->remaining_size == 0)
+                    break;
 
-                // A denied burst holds its port until it is granted
-                if (!_this->port_stalled[i])
+                // The RTL output spill has two entries and registered output.
+                // A full spill cannot accept on the cycle it first drains.
+                if (_this->request_spills[i].size() < 2 &&
+                    _this->spill_block_cycle[i] != _this->vu.iss.clock.get_cycles() &&
+                    _this->rob_allocation_cycle[i] != _this->vu.iss.clock.get_cycles())
                 {
-                    // A load also needs a free ROB entry of the port, which is what
-                    // limits the number of outstanding loads. Like the RTL reorder
-                    // buffer, which reports itself full one entry before the end, the
-                    // last entry is never allocated. A store needs no entry, and is
-                    // thus not limited.
-                    if (!_this->pending_is_write &&
-                        _this->rob_count[i] >= (int)_this->rob[i].size() - 1)
+                    // A real load may allocate every ROB entry.
+                    if (!_this->pending_is_write && _this->rob_available[i] == 0)
                     {
                         continue;
                     }
@@ -628,8 +783,8 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     {
                         continue;
                     }
-                    uint64_t size = std::min((uint64_t)_this->burst_size,
-                        _this->pending_size - req_offset);
+                    uint64_t size =
+                        std::min((uint64_t)_this->burst_size, _this->pending_size - req_offset);
 
                     // The producer must have committed the elements this burst reads
                     if (_this->pending_is_write &&
@@ -648,8 +803,9 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     }
                     else if (_this->reg_indexed != -1)
                     {
-                        uint64_t offset = velem_get_value(&_this->vu.iss, _this->reg_indexed, req_idx,
-                            _this->inst_elem_size, _this->vu.iss.vector.lmul);
+                        uint64_t offset =
+                            velem_get_value(&_this->vu.iss, _this->reg_indexed, req_idx,
+                                            _this->inst_elem_size, _this->vu.iss.vector.lmul);
                         addr = _this->pending_addr + offset;
                     }
                     else
@@ -658,9 +814,10 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     }
 
                     _this->trace.msg(vp::Trace::LEVEL_TRACE,
-                        "Sending request (id: %d, port: %d, addr: 0x%lx, size: 0x%lx, remaining_size: 0x%lx, is_write: %d)\n",
-                        pending_insn->id, i, addr, size, _this->remaining_size,
-                        _this->pending_is_write);
+                                     "Sending request (id: %d, port: %d, addr: 0x%lx, size: "
+                                     "0x%lx, remaining_size: 0x%lx, is_write: %d)\n",
+                                     pending_insn->id, i, addr, size, _this->remaining_size,
+                                     _this->pending_is_write);
                     _this->event_addr[i].event((uint8_t *)&addr);
                     _this->event_size[i].event((uint8_t *)&size);
                     _this->event_is_write[i].event((uint8_t *)&_this->pending_is_write);
@@ -687,6 +844,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     // io_v2 reset of the per-send fields. Status starts OK; the slave
                     // downgrades it to IO_RESP_INVALID on error.
                     req->prepare();
+                    req->parent = nullptr;
                     req->set_resp_status(vp::IO_RESP_OK);
 
                     if (_this->pending_is_write)
@@ -701,12 +859,22 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                         // No argument stack in io_v2: the back-link travels in
                         // the initiator field.
                         req->initiator = (void *)vlsu_req;
+                        req->burst_id = _this->rob_next[i];
+                        _this->rob_next[i] =
+                            (_this->rob_next[i] + 1) % _this->rob[i].size();
+                        _this->rob_first[i] = _this->rob_next[i];
+                        _this->rob_allocation_cycle[i] = _this->vu.iss.clock.get_cycles();
                     }
                     else
                     {
+                        vlsu_req->destination = velem;
+                        vlsu_req->data.assign(size, 0);
+                        req_data = vlsu_req->data.data();
                         int rob_id = _this->rob_next[i];
                         _this->rob_next[i] = (rob_id + 1) % _this->rob[i].size();
                         _this->rob_count[i]++;
+                        _this->rob_available[i]--;
+                        _this->rob_allocation_cycle[i] = _this->vu.iss.clock.get_cycles();
 
                         VlsuRobEntry &rob_entry = _this->rob[i][rob_id];
                         rob_entry.port = i;
@@ -716,6 +884,7 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                         rob_entry.req = vlsu_req;
 
                         req->initiator = (void *)&rob_entry;
+                        req->burst_id = rob_id;
                     }
 
                     req->set_addr(addr);
@@ -724,26 +893,14 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                     req->set_data(req_data);
                     slot.nb_pending_bursts++;
 
-                    vp::IoReqStatus err = _this->ports[i].req(req);
-
-                    // The burst has left the instruction as soon as it is sent,
-                    // even when the downstream denies it.
+                    _this->request_spills[i].push_back(
+                        {req, _this->vu.iss.clock.get_cycles() + 1});
+                    // Issue release is acceptance into the output spill. The
+                    // downstream handshake is a separate event on a later edge.
                     _this->burst_issued(req, i);
-
-                    if (err == vp::IO_REQ_DENIED)
-                    {
-                        // Park the burst on its port; it is re-issued inside the
-                        // retry callback.
-                        _this->port_stalled[i] = true;
-                        _this->denied_reqs[i] = req;
-                    }
-                    else if (err == vp::IO_REQ_DONE)
-                    {
-                        _this->handle_done(req);
-                    }
-                    // GRANTED: completion arrives through port_resp_muxed.
                 }
             }
+
         }
     }
 
@@ -763,6 +920,46 @@ void VuLsu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             slot.done = false;
             pending_insn->timestamp = _this->vu.iss.clock.get_cycles() + 1;
             _this->vu.insn_end(pending_insn);
+            _this->trace.msg(vp::Trace::LEVEL_TRACE, "R %ld %d\n",
+                             (long)_this->vu.iss.clock.get_cycles(), pending_insn->id);
         }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+void VuLsu::drain_spills()
+{
+    auto cycle = vu.iss.clock.get_cycles();
+    for (int p = 0; p < nb_ports; ++p)
+    {
+        auto &spill = request_spills[p];
+        if (port_stalled[p] || spill.empty() || spill.front().ready_cycle > cycle ||
+            port_issue_cycle[p] == cycle)
+            continue;
+        auto *req = spill.front().request;
+        auto status = ports[p].req(req);
+        if (status == vp::IO_REQ_DENIED)
+        {
+            port_stalled[p] = true;
+            denied_reqs[p] = req;
+            continue;
+        }
+        if (spill.size() == 2)
+            spill_block_cycle[p] = cycle;
+        spill.pop_front();
+        port_issue_cycle[p] = cycle;
+        if (req->get_is_write())
+            last_store_issue_cycle = cycle;
+        if (status == vp::IO_REQ_DONE)
+            handle_done(req);
     }
 }
