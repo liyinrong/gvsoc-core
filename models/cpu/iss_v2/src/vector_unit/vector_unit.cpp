@@ -213,6 +213,10 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
     pending_insn->handler = handler;
     this->trace.msg(vp::Trace::LEVEL_TRACE, "Enqueue instruction (pc: 0x%lx, id: %d)\n",
         entry->addr, pending_insn->id);
+    if (this->observer)
+    {
+        this->observer->vu_offload(this->iss.clock.get_cycles(), pending_insn);
+    }
 
 	iss_insn_t *insn = this->iss.exec.get_insn(pending_insn->entry);
 
@@ -301,6 +305,11 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
         this->current_insn_reg_2 = pending_insn->reg_2;
         // Force trace dump since the core may be stalled which would skip trace
         pending_insn->handler(&this->iss, insn, insn->addr);
+        // After the handler, so that an observer sees the vl and vtype it set.
+        if (this->observer)
+        {
+            this->observer->vu_dispatch(this->iss.clock.get_cycles(), pending_insn, -1);
+        }
 
         this->insn_end(pending_insn);
     }
@@ -371,6 +380,10 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
         {
             // Enqueue the instruction to the processing block
             block->enqueue_insn(pending_insn);
+            if (this->observer)
+            {
+                this->observer->vu_dispatch(this->iss.clock.get_cycles(), pending_insn, block_id);
+            }
         }
         else
         {
@@ -399,6 +412,11 @@ void Vu::insn_end(PendingInsn *pending_insn)
 
     this->trace.msg(vp::Trace::LEVEL_TRACE, "End of instruction (pc: 0x%lx, id: %d)\n",
         insn->addr, pending_insn->id);
+    if (this->observer)
+    {
+        this->observer->vu_retire(this->iss.clock.get_cycles(), pending_insn,
+            insn->decoder_item->u.insn.block_id);
+    }
 
 #ifdef CONFIG_GVSOC_STATS_ACTIVE
     // Account the per-label execution duration: from the block's real start to
@@ -470,9 +488,38 @@ void Vu::insn_end(PendingInsn *pending_insn)
     this->fsm_event.enable();
 }
 
+bool Vu::executing()
+{
+    for (PendingInsn &pending_insn : this->pending_insns)
+    {
+        if (pending_insn.valid && !pending_insn.done && pending_insn.exec_start_cycle >= 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int Vu::stalled_block()
+{
+    if (this->stalled_insns.empty())
+    {
+        return -1;
+    }
+    iss_insn_t *insn = this->iss.exec.get_insn(this->stalled_insns.front()->entry);
+    return insn->decoder_item->u.insn.block_id;
+}
+
 void Vu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 {
     Vu *_this = (Vu *)__this;
+
+    // The FSM runs exactly once per cycle while an instruction is in flight
+    // (it disables itself only once none is left).
+    if (_this->observer && _this->nb_pending_insn.get() != 0)
+    {
+        _this->observer->vu_cycle(_this->iss.clock.get_cycles());
+    }
 
     // Check if the pending instruction at the head must be terminated
     if (_this->nb_pending_insn.get() > 0)
@@ -507,6 +554,10 @@ void Vu::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         {
             _this->stalled_insns.pop();
             block->enqueue_insn(pending_insn);
+            if (_this->observer)
+            {
+                _this->observer->vu_dispatch(_this->iss.clock.get_cycles(), pending_insn, block_id);
+            }
         }
     }
 

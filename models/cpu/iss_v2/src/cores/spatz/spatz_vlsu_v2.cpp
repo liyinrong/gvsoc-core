@@ -609,6 +609,10 @@ void VuLsu::port_retry_muxed(vp::Block *__this, int id, vp::IoRetryChannel)
 
     _this->denied_reqs[id] = nullptr;
 
+    if (_this->vu.observer)
+    {
+        _this->vu.observer->vu_mem_request(_this->vu.iss.clock.get_cycles(), id);
+    }
     vp::IoReqStatus err = _this->ports[id].req(req);
 
     if (err == vp::IO_REQ_DENIED)
@@ -1869,6 +1873,10 @@ void VuLsu::drain_spills()
         }
 
         vp::IoReq *req = spill.front().request;
+        if (this->vu.observer)
+        {
+            this->vu.observer->vu_mem_request(cycle, p);
+        }
         vp::IoReqStatus err = this->ports[p].req(req);
 
         if (err == vp::IO_REQ_DENIED)

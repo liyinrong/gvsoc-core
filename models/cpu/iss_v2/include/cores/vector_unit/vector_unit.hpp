@@ -104,6 +104,28 @@ public:
 #endif
 };
 
+// Observes the vector unit's activity, e.g. for a performance trace. Each call
+// is made in the cycle of the event, and observing never changes the timing.
+class VuObserver
+{
+public:
+    virtual ~VuObserver() {}
+    // Once per cycle while the unit has an instruction in flight.
+    virtual void vu_cycle(int64_t cycle) {}
+    // An instruction accepted from the scalar core.
+    virtual void vu_offload(int64_t cycle, PendingInsn *insn) {}
+    // An instruction handed to a block (Vu::blocks_e), or to none (-1) when the
+    // unit executes it itself, like vsetvl.
+    virtual void vu_dispatch(int64_t cycle, PendingInsn *insn, int block) {}
+    // An instruction finished by its block (-1 as for vu_dispatch).
+    virtual void vu_retire(int64_t cycle, PendingInsn *insn, int block) {}
+    // A compute block fed one operand word: the elements it holds and the
+    // elements a full word holds at the current element width.
+    virtual void vu_word(int64_t cycle, int block, int nb_elems, int nb_elems_word) {}
+    // A VLSU memory port presented a request.
+    virtual void vu_mem_request(int64_t cycle, int port) {}
+};
+
 // This represents a generic HW block where vector instructions can be forwarded
 class VuBlock : public vp::Block
 {
@@ -111,6 +133,11 @@ public:
     VuBlock(Block *parent, std::string name) : vp::Block(parent, name) {}
     // False if the block can accept a new instruction
     virtual bool is_full() = 0;
+    // Read-only status for observers: whether the block holds an instruction,
+    // and the kind of the current one (compute: 0 integer, 1 float; memory:
+    // 0 load, 1 store).
+    virtual bool busy() { return false; }
+    virtual int substate() { return 0; }
     // Enqueue a new instruction to the block
     virtual void enqueue_insn(PendingInsn *pending_insn) = 0;
     // Initialize ISA decoding tree. Used to attach special handlers to instructions
@@ -126,6 +153,10 @@ public:
     void reset(bool active) override;
     bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
+    bool busy() override { return !this->insns.empty() || !this->draining.empty(); }
+    int substate() override { return this->last_unit_class == 0 ? 1 : 0; }
+    // The instruction waiting to start or executing, NULL if none.
+    PendingInsn *head() { return this->insns.empty() ? nullptr : this->insns.front(); }
 
 private:
     // Handler for internal FSM
@@ -266,6 +297,12 @@ public:
     bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
     void isa_init() override;
+    bool busy() override { return this->nb_pending_insn.get() != 0; }
+    int substate() override { return this->pending_is_write; }
+    // Reorder-buffer view per memory port: entries allocated, and capacity.
+    int nb_mem_ports() const { return this->nb_ports; }
+    int rob_occupancy(int port) const { return this->rob_count[port]; }
+    int rob_capacity(int port) const { return (int)this->rob[port].size(); }
 
 private:
     // Whether the request side of the VLSU has handed the on-going operation
@@ -1112,6 +1149,18 @@ public:
     // Return true when queue if full and vu can not accept new instructions
     bool queue_is_full() { return this->queue_full.get(); }
     bool queue_is_empty() { return this->nb_pending_insn == 0; }
+
+    // Activity observer (see VuObserver), NULL when nobody observes.
+    VuObserver *observer = nullptr;
+    // Read-only views for observers.
+    int pending_count() { return this->nb_pending_insn.get(); }
+    VuBlock *get_block(int id) { return this->blocks[id]; }
+    // The block the oldest undispatched instruction waits for, -1 if none waits.
+    int stalled_block();
+    // Whether an instruction still waits for an older one's result.
+    bool has_input_deps(PendingInsn *insn) { return this->insns_in_deps[insn->id] != 0; }
+    // Whether a dispatched instruction is unfinished.
+    bool executing();
     // Return the CVA6 register value associated to the instruction being executed
     inline uint64_t current_insn_reg_get() { return current_insn_reg; }
     inline uint64_t current_insn_reg_2_get() { return current_insn_reg_2; }

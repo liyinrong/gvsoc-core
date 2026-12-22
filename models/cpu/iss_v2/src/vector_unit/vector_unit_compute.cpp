@@ -275,6 +275,13 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
             _this->vu.current_insn_reg = pending_insn->reg;
             _this->vu.current_insn_reg_2 = pending_insn->reg_2;
 
+            if (_this->vu.observer)
+            {
+                _this->vu.observer->vu_word(_this->vu.iss.clock.get_cycles(),
+                    _this == _this->vu.blocks[Vu::vslide_id] ? Vu::vslide_id : Vu::vfpu_id,
+                    _this->vend - _this->vstart, nb_elem_per_cycle);
+            }
+
             _this->vu.insn_latency = 0;
             _this->vu.insn_passes = 1;
             _this->vu.insn_extra_latency = 0;
