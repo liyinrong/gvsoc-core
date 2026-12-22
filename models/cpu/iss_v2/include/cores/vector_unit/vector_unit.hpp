@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <deque>
 #include <queue>
 #include <cpu/iss_v2/include/types.hpp>
 #include <cpu/iss_v2/include/stats/insn_duration.hpp>
@@ -46,6 +47,12 @@ public:
     bool in_can_be_chained;
     bool out_can_be_chained;
     int nb_bytes_done;
+    // In-order prefix of nb_bytes_done: the largest byte count whose elements
+    // are all already committed. Compute chunks commit in order so it tracks
+    // nb_bytes_done there; a VLSU producer overwrites it with the frontier
+    // over its out-of-order bursts, so a chained consumer never trails into an
+    // element whose response is still in flight.
+    int nb_bytes_contig;
     float chaining_factor;
     float out_chaining_factor;
     int8_t inreg0_index;
@@ -78,6 +85,23 @@ public:
     // Handler executing the instruction, the full or fast one depending on
     // the variant of the stub which enqueued it
     iss_reg_t (*handler)(Iss *, iss_insn_t *, iss_reg_t);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    // Result words this instruction still owes the VRF. The RTL keeps an
+    // instruction's ID in running_insn_q while its write-back is still in
+    // flight (spatz_controller.sv, vfu_rsp_pending_q), so the slot must
+    // stay allocated until this reaches zero. A VLSU response releases its ID directly
+    // (vlsu_rsp_valid_i): a load occupies no write pipeline of its own.
+    int vrf_writes_pending = 0;
+    // Words this instruction has already written, used for the narrowing and
+    // widening cadence: their credit only fires every second word
+    // (spatz_controller.sv, wrote_result_d and wrote_result_narrowing_q).
+    int vrf_words_written = 0;
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+    // Keep the registered dependency view through the retirement edge.
+    int64_t vrf_release_cycle = -1;
+    uint64_t vrf_released_deps = 0;
+#endif
+#endif
 };
 
 // This represents a generic HW block where vector instructions can be forwarded
@@ -100,7 +124,7 @@ class VuCompute : public VuBlock
 public:
     VuCompute(Vu &vu, std::string name);
     void reset(bool active) override;
-    bool is_full() override { return this->insns.size() == 4; }
+    bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
 
 private:
@@ -126,6 +150,26 @@ private:
     // They do not block the issue of the next instruction; their
     // scoreboard entry is released once their timestamp has passed.
     std::vector<PendingInsn *> draining;
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // Cycle at which the operation queue last held a full two entries. A full
+    // spill_register keeps its ready low through the cycle it drains
+    // (spill_register_flushable.sv: b_fill = a_drain && !ready_i), so the
+    // credit only comes back the cycle after.
+    int64_t operation_full_cycle = -1;
+    // Result words already executed but not yet presented to the VRF. The VFU
+    // has one write port writing one word per cycle, and releases a result
+    // only once that port can take it (spatz_vfu.sv, normal_result_ready
+    // requires vrf_wvalid_i), so the queue drains strictly in order and
+    // at most once per cycle. This is the existing result pipeline seen by the
+    // scoreboard, not a hardware FIFO added by TeraNoC: it only delays the
+    // per-cycle write credit the consumers of the instruction read.
+    struct Writeback
+    {
+        PendingInsn *insn;
+        int64_t ready_cycle;
+    };
+    std::deque<Writeback> writebacks;
+#endif
     // When the instruction is chained, this indicates the minimum cyclestamp where the instruction
     // can finished, based on operation duration.
     int64_t end_cyclestamp;
@@ -160,6 +204,23 @@ public:
     int nb_pending_bursts;
     // Used by some blocks to flag the termination
     bool done;
+
+    // Contiguous-frontier bookkeeping for chaining. A load's bursts retire out
+    // of order across the ports, so the byte counter can run past bytes whose
+    // neighbours are still in flight. done_ranges holds the committed
+    // [start, end) byte ranges relative to base_vstart; contig_bytes is the
+    // in-order prefix that is actually present in the register file.
+    int base_vstart = 0;
+    int contig_bytes = 0;
+    struct DoneRange { int start; int end; };
+    std::vector<DoneRange> done_ranges;
+    // A store instruction does not retire on its own last acknowledgement: the
+    // RTL makes it wait for every store in flight to drain, and one edge past
+    // the final one (spatz_vlsu.sv: stores_drained gates commit_insn_complete
+    // for stores and deasserts the cycle after the last ack).
+    bool is_store = false;
+    // Bytes each lane must still pass to the VRF spill for this instruction.
+    std::vector<int> lane_remaining;
 };
 
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
@@ -196,11 +257,16 @@ public:
     void reset(bool active) override;
     void start() override;
     VuLsu(Vu &vu, Iss &iss);
-    bool is_full() override { return this->nb_pending_insn.get() == VuLsu::queue_size; }
+    bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
     void isa_init() override;
 
 private:
+    // Whether the request side of the VLSU has handed the on-going operation
+    // over. The RTL releases it when the memory side has finished every port
+    // and no write is pending (spatz_vlsu.sv, queue_control). This allows
+    // the next instruction in while the current one is being committed.
+    bool request_released();
     // Handler for internal FSM
     static void fsm_handler(vp::Block *__this, vp::ClockEvent *event);
     static void handle_insn_load(VuLsu *vlsu, iss_insn_t *insn);
@@ -221,9 +287,12 @@ private:
     // now or push it to the delayed-bursts queue for get_full_latency()
     // cycles.
     void handle_done(vp::IoReq *req);
-    // Terminate one burst: commit its elements to the VRF (chaining) and
-    // retire it from the per-port in-order ROB.
-    void burst_done(vp::IoReq *req);
+    // Record a response in its private ROB buffer. Commit is clocked separately. ``resp_port`` is the port the
+    // response came in on, which for a burst beat is the lane it belongs to.
+    void burst_done(vp::IoReq *req, int resp_port = -1);
+    // Record a committed [start, end) byte range and advance the instruction's
+    // contiguous frontier over the in-order prefix.
+    void commit_range(VuLsuPendingInsn &slot, int start, int end);
 
     // Number of instruction that can be enqueued at the same time
     static constexpr int queue_size = 4;
@@ -243,6 +312,15 @@ private:
     iss_addr_t pending_size;
     bool pending_is_write;
     uint8_t *pending_velem;
+    // pending_velem at the first request of the on-going access, i.e. the base of the
+    // vector register group. Tells how far into the group a request reads.
+    uint8_t *pending_velem_base;
+    // Stores in flight, across every instruction: the RTL counts them globally
+    // and a store instruction only retires once the count has drained.
+    int nb_pending_stores = 0;
+    // Cycle of the last store acknowledgement, so retirement can wait the extra
+    // edge the RTL takes to see the count reach zero.
+    int64_t last_store_response_cycle = -1;
     int pending_vreg;
     int insn_first;
     int insn_first_waiting;
@@ -254,14 +332,37 @@ private:
     // we use the muxed variants so a single pair of callbacks dispatches by
     // port id.
     std::vector<vp::IoMaster> ports;
-    // Queues of requests. Each port has its own queue to model limited
-    // outstanding requests.
+    // Shared load request carriers. Per-lane ROB occupancy limits outstanding
+    // loads; an idle lane must not strand transport storage another lane needs.
     std::vector<vp::Queue *> req_queues;
     // Whole list of requests for all ports
     std::vector<vp::IoReq> requests;
     // Per-port request denied by the downstream and waiting for its retry()
     // signal. A port with a parked request issues nothing else.
     std::vector<vp::IoReq *> denied_reqs;
+
+    // A request built by the issue loop but not handed to its port yet. RTL
+    // puts one spill register between the two (spatz_vlsu.sv,
+    // i_spatz_mem_req_register). The port's registered output issues the
+    // request on the next edge. Two entries deep,
+    // and a full spill keeps its ready low through the cycle it drains.
+    struct SpillRequest
+    {
+        vp::IoReq *request;
+        // Cycle the registered output makes it eligible, one edge after the
+        // request was built.
+        int64_t ready_cycle;
+    };
+    std::vector<std::deque<SpillRequest>> request_spills;
+    // Cycle a port's spill last held two entries, so it cannot accept on the
+    // edge it drains from that state.
+    std::vector<int64_t> spill_block_cycle;
+    // Cycle a port's registered output last issued, so it hands over at most
+    // one request per edge like the RTL handshake.
+    std::vector<int64_t> port_issue_cycle;
+    // Hand the head of every port's spill to its port, if the port is free and
+    // the request's registered edge has come.
+    void drain_spills();
     int nb_ports;
     iss_reg_t stride;
     bool strided;
@@ -281,8 +382,34 @@ private:
     int reg_indexed;
     int pending_elem;
     int inst_elem_size;
+    // Base of the on-going transfer, fixed for its whole duration: request k
+    // of it belongs to port k % nb_ports and carries the k-th word (or the
+    // k-th element of a strided or indexed access) counted from this base
+    // (spatz_vlsu.sv, gen_mem_req_addr and mem_operation_valid against the
+    // port's own counter). Each port derives its requests from the base
+    // and its own count, so a blocked port keeps its own words.
+    iss_addr_t xfer_addr;
+    uint8_t *xfer_velem;
+    int xfer_vstart;
+    iss_addr_t xfer_size;
+    // Number of requests the transfer is cut into
+    iss_addr_t xfer_nreq;
+    iss_addr_t burst_bytes = 0;
+    // Size of the request the port is currently building, taken from its own
+    // place in the transfer and not from what is left of a shared cursor
+    iss_addr_t req_size;
     int64_t op_timestamp;
     bool prev_is_write;
+    // Cycle the on-going operation's last request was built, plus the two
+    // edges the RTL takes to register the port counters reaching their maximum
+    // and then release the operation spill (spatz_vlsu.sv, queue_control).
+    // Until then the request side remains occupied.
+    int64_t request_release_cycle = -1;
+    // Cycle a store request was last handed to a port. A store still in the
+    // output spill keeps the operation from being released, so the release
+    // only comes one edge after the last one has left it
+    // (spatz_vlsu.sv, write_pending).
+    int64_t last_store_issue_cycle = -1;
     // Whether the previous VLSU instruction was an indexed access, used to
     // model the index-fetch startup of back-to-back indexed streams
     bool prev_is_indexed;
@@ -318,6 +445,38 @@ private:
 
     std::priority_queue<DelayedBurst, std::vector<DelayedBurst>, DelayedBurstCompare> delayed_bursts;
 
+    // One port-zero load burst in flight. A burst is a single request whose
+    // window the burst adapter stripes back over the lanes, so it holds a
+    // window of entries in every lane's buffer and the beats carry the context
+    // that says which entry they belong to. The parent request reaches this
+    // slot through its ``initiator``, which the adapter returns on every beat.
+    struct VlsuBurst
+    {
+        // Set while the burst is in flight
+        bool allocated = false;
+        // Its single request, held out of its port queue until the last beat
+        vp::IoReq *req = nullptr;
+        // Instruction the burst belongs to
+        VuLsuPendingInsn *slot = nullptr;
+        // Register file and address the window starts at
+        uint8_t *base_velem = nullptr;
+        iss_addr_t base_addr = 0;
+        int elem_size = 0;
+        // Words (the adapter's 32-bit beat) in the window and how many have
+        // come back
+        int words = 0;
+        int returned = 0;
+        // Id the adapter echoes back on every beat:
+        // (base_id + the lane's beat index) % (the lane's buffer depth)
+        int base_id = 0;
+        // First reorder buffer id reserved on each lane, and how many of those
+        // reserved ids that lane really receives a beat for; the rest are
+        // dummies it never fills
+        std::vector<int> lane_first;
+        std::vector<int> lane_share;
+        std::vector<int> reserved_rows;
+    };
+
     // Per-port in-order reorder buffer entry. The request keeps a pointer to
     // its entry in ``initiator`` (io_v2 has no arg stack).
     struct VlsuRobEntry
@@ -332,6 +491,12 @@ private:
         // If the response is valid
         bool valid = false;
 
+        // Cycle the entry may leave its buffer. A response only marks an
+        // entry; the drain is the clocked FSM's, so the data reaches the
+        // register file on the edge after the response, and a port pushes one
+        // row per edge.
+        int64_t ready_cycle = 0;
+
         // Request itself
         vp::IoReq *req = nullptr;
 
@@ -345,28 +510,147 @@ private:
         int vstart = 0;
         int size = 0;
 
-        // Masked access support. A masked LOAD lands in `scratch` instead of
-        // straight in the vector register file, and the active elements are
-        // merged into `vrf_dest` when the entry retires, so the inactive ones
-        // keep their previous value (mask-undisturbed). A masked STORE points
-        // the request's byte strobe at `strb`, so the target commits only the
-        // active elements. `masked` is false for the common unmasked case, in
-        // which neither buffer is touched.
+        // Loads land in scratch until clocked VRF commit. For masked loads,
+        // strb selects which bytes update vrf_dest. Stores snapshot their
+        // operand here and pass strb to memory when masked.
         bool masked = false;
         uint8_t *vrf_dest = nullptr;
         // Sized for one request, which never exceeds the lane width.
         uint8_t scratch[VLSU_MAX_REQ_SIZE];
         uint8_t strb[VLSU_MAX_REQ_SIZE];
+
+        // Reserved id a burst never reaches: it carries no request, no beat
+        // and no data, it only keeps the lanes' buffers level, like the dummy
+        // ids of the RTL reorder buffer (reorder_buffer.sv id_dummy_cnt_i).
+        bool dummy = false;
+    };
+
+    struct LoadWriteback
+    {
+        int64_t ready_cycle;
+        std::vector<VlsuRobEntry> words;
+    };
+    // Two spill entries and the coalescing register, owning copies of the
+    // response data after the ROB slots are freed.
+    std::deque<LoadWriteback> load_writebacks;
+    int64_t load_counter_ready_cycle = -1;
+    int64_t load_write_cycle = -1;
+
+    // One store operand a lane's buffer holds. The row capture below reads a
+    // whole row out of the register file in ONE registered access and slices
+    // it across the lanes (spatz_vlsu.sv, rob_wdata[port] =
+    // vrf_rdata_i[0][ELEN*port +: ELEN]), so the word a lane carries is its
+    // position in the row and not something its own port read.
+    struct StoreWord
+    {
+        // Byte offset in the instruction's data. It is also the word's offset
+        // in the address stream, which is what lets the lanes drift apart
+        // without a shared pointer going stale.
+        iss_addr_t offset;
+        // Cycle the registered read makes it available
+        int64_t ready_cycle;
+        std::vector<uint8_t> data;
     };
 
     // Reorder buffer
     std::vector<std::vector<VlsuRobEntry>> rob;
+    // Stable contexts for stores in flight. Carriers grow on demand: memory
+    // latency must not turn the load ROB depth into a store outstanding limit. A store holds no
+    // reorder buffer entry across the memory round trip -- the RTL pops it the
+    // cycle the request enters the output spill (spatz_vlsu.sv, store
+    // rob_pop), so its acknowledgement needs its own carrier. It is also why a store
+    // never waits for a free entry: on RTL stores are not allocated in the
+    // load reorder buffer at all, they count in a separate, much wider
+    // counter (spatz_vlsu.sv, MaxStoreRequestsPerPort and StoreCountWidth).
+    std::deque<VlsuRobEntry> store_ctxs;
+    std::deque<vp::IoReq> store_requests;
+    std::vector<vp::IoReq *> free_store_requests;
     // Next available entry in the ROB for each port
     std::vector<int> rob_next;
     // The first entry in the ROB which is waiting for response for each port
     std::vector<int> rob_first;
     // Number of allocated entries in the ROB for each port
     std::vector<int> rob_count;
+    // Credits sampled before this cycle's ROB pops. full_o/id_valid_o in
+    // reorder_buffer.sv depend on registered occupancy, not a same-edge pop.
+    std::vector<int> rob_available;
+    // Store operands read out of the register file but not yet handed to a
+    // port, one queue per lane (spatz_vlsu.sv, vrf_re_o[0]).
+    std::vector<std::deque<StoreWord>> store_words;
+    // Whether the on-going access takes the row-captured store path
+    bool buffered_store = false;
+    // Its size, how much of it the capture has read, and the address its
+    // first byte sits at
+    iss_addr_t store_total_size = 0;
+    iss_addr_t store_read_size = 0;
+    iss_addr_t store_base_addr = 0;
+    // Cycle of the last capture, so a row is read at most once per edge, like
+    // the single vrf_re_o[0] of the spatz_vlsu store branch
+    int64_t store_row_cycle = -1;
+    // Read one row of the on-going buffered store into every lane's queue, if
+    // all of them have room and the producer committed what it reads
+    void read_store_row(VuLsuPendingInsn &slot);
+    // Words each lane owns of the on-going ordinary access, how many of them
+    // its port has issued, and how many padding ids it still owes
+    // (spatz_vlsu.sv, pad_init keeps every lane level with lane 0 that way).
+    std::vector<int> lane_share;
+    std::vector<int> lane_issued;
+    std::vector<int> padding_left;
+    // Reserve the ids an ordinary load owes its short lanes
+    void pad_lanes();
+    // Free the padding dummies sitting at the head of a lane's buffer
+    // Drain the reorder buffers from a clocked edge: every entry a response
+    // has marked and that is at the head of its port retires, at most one per
+    // port and per edge, which is the single row the register file takes.
+    void commit_loads();
+    // Cycle each port's buffer last moved its head, so the drain stops at one
+    // row per edge and per port.
+    std::vector<int64_t> rob_pop_cycle;
+    // Free ids of one lane's buffer, counting both the words waiting to be
+    // issued and the ones already handed over
+    int store_room(int port) const;
+    // Number of outstanding loads one port's buffer holds (NrOutstandingLoads),
+    // which bounds how much of a transfer one burst may cover.
+    int nb_outstanding_reqs;
+
+    // Port-zero load bursts (vu/spatz_burst). Everything below is inert while
+    // burst_enabled is false: burst_load stays false and no access ever takes
+    // the burst path.
+    bool burst_enabled;
+    // Words (32-bit, the adapter's beat) in one burst window
+    int max_burst_words;
+    // Alignment a burst base requires: MaxBurstWords*MemDataWidthB of
+    // spatz_vlsu.sv, one wide access the burst must not straddle
+    iss_addr_t burst_align_bytes;
+    // Whether the on-going access takes the port-zero burst path
+    bool burst_load;
+    // In-flight bursts
+    std::vector<VlsuBurst> bursts;
+    VlsuBurst *allocating_burst = nullptr;
+    bool issue_burst_tail(VuLsuPendingInsn &slot);
+    void finish_burst_issue(VuLsuPendingInsn &slot, int size);
+
+    // Issue one port-zero burst covering up to max_burst_words of the on-going
+    // access: reserve a whole window in every lane's buffer, then send the
+    // single request that carries it. Returns false when the lanes cannot take
+    // the window yet.
+    bool issue_burst(VuLsuPendingInsn &slot);
+    // Deliver one beat of a burst: recover the word and the lane entry it
+    // belongs to from the id the adapter stamped on it, and land its data in
+    // the register file. Returns the entry the retire walk must start from.
+    VlsuRobEntry *burst_beat(VlsuBurst *burst, vp::IoReq *req, int lane);
+    // Whether a request carries a burst in initiator rather than the reorder
+    // buffer entry of an ordinary access. The bursts live in an array of this
+    // block and the entries in the buffers', so the value tells which it is --
+    // without reading it, since one of the two is not an entry at all.
+    bool is_burst_request(vp::IoReq *req);
+    // Store requests carry their own context, independent of the load ROB.
+    bool is_store_ctx(vp::IoReq *req);
+    // Complete one store request. The store released its reorder buffer entry
+    // when the request entered the output spill, so no lane's buffer waits for
+    // this response: it only carries the instruction's burst count and the
+    // global store count, and returns the request to its port pool.
+    void store_done(vp::IoReq *req, VlsuRobEntry *ctx);
 };
 
 #else
@@ -798,6 +1082,23 @@ public:
     void insn_end(PendingInsn *insn);
     void insn_commit(PendingInsn *pending_insn, int nb_elems);
     bool insn_ready(PendingInsn *insn);
+    // Same, but for an instruction about to read the elements up to next_read, rather
+    // than the chunk after the ones it already processed. A store reads the register
+    // file once per request, so it is checked request by request.
+    bool insn_ready(PendingInsn *insn, int next_read, bool check_output = true);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    // Roll the per-cycle VRF write credit over to a new cycle. Called by every
+    // accessor so that a cycle in which nothing touches the VRF still decays
+    // the credit to zero.
+    void vrf_tick();
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+    bool vrf_ready(PendingInsn *insn);
+#endif
+    // Register that an instruction presents a result word to the VRF this
+    // cycle. The RTL registers the pulse, so it is what its consumers see on
+    // the next cycle (spatz_controller.sv, wrote_result_q).
+    void vrf_write(PendingInsn *insn, bool pulse = true);
+#endif
     // Called by the ISS to offload an instruction to vu. The instruction is pushed to the queue
     // of pending instruction, analyzed, and push to a processing block for executing once
     // dependencies are resolved. Can be called only when queue is not full.
@@ -850,6 +1151,9 @@ private:
 
     template<bool fast>
     static iss_reg_t load_store_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    static iss_reg_t fence_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc);
+#endif
     // Handler for internal FSM
     static void fsm_handler(vp::Block *__this, vp::ClockEvent *event);
     // Allocate a slot for an instruction being enqueued. This is used to duplicate the cva6
@@ -881,6 +1185,7 @@ private:
     std::vector<PendingInsn> pending_insns;
     // True if the queue is full and vu can not accept any other instruction
     vp::Register<bool> queue_full;
+
     // List of processing blocks
     std::vector<VuBlock *> blocks;
     // CVA6 register associated to the instruction being executed. This is used by instruction
@@ -899,6 +1204,14 @@ private:
     std::vector<uint64_t> insns_out_deps;
     uint64_t writing_insns[32];
     uint64_t reading_insns[32];
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    // Per-cycle VRF write credit, one bit per instruction: the RTL's
+    // wrote_result_q. Set on the cycle a unit writes that instruction's result
+    // word, and read by its consumers on the next one.
+    uint64_t vrf_writes;
+    uint64_t vrf_previous_writes;
+    int64_t vrf_cycle;
+#endif
     int insn_latency;
 
 #ifdef CONFIG_GVSOC_STATS_ACTIVE

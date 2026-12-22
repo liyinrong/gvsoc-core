@@ -31,12 +31,30 @@ fsm_event(this, &VuCompute::fsm_handler)
     this->traces.new_trace_event_string("label", &this->event_label);
 }
 
+bool VuCompute::is_full()
+{
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // Spatz holds two operations per execution unit, not four, and a full
+    // queue's credit stays unavailable through the cycle it drains. Every
+    // operation takes sizeless work from the same spill, and the VFU and the
+    // VSLDU each have their own, so one bound covers both.
+    return this->insns.size() >= 2 ||
+        this->operation_full_cycle == this->vu.iss.clock.get_cycles();
+#else
+    return this->insns.size() == 4;
+#endif
+}
+
 void VuCompute::reset(bool active)
 {
     if (active)
     {
         uint8_t zero = 0;
         this->draining.clear();
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+        this->operation_full_cycle = -1;
+        this->writebacks.clear();
+#endif
         this->event_active.event(&zero);
         this->last_unit_class = -1;
         this->unit_busy_until[0] = 0;
@@ -57,7 +75,15 @@ void VuCompute::enqueue_insn(PendingInsn *pending_insn)
     // Just push the instruction and let the FSM handle it if needed.
     // It is marked for execution in the next cycle so that the FSM does not handle it in this
     // cycle in case the FSM is already active
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // The VFU and the VSLDU each have one registered two-entry operation spill
+    // (spatz_vfu.sv, spatz_vsldu.sv), whose occupancy is registered: an
+    // accepted operation is only presented to the unit on the next edge.
+    pending_insn->timestamp =
+        std::max<uint64_t>(pending_insn->timestamp, this->vu.iss.clock.get_cycles() + 1);
+#else
     pending_insn->timestamp++;
+#endif
     this->insns.push(pending_insn);
     this->fsm_event.enable();
 }
@@ -65,6 +91,43 @@ void VuCompute::enqueue_insn(PendingInsn *pending_insn)
 void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 {
     VuCompute *_this = (VuCompute *)__this;
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // Remember when the operation queue was full, so its credit stays
+    // unavailable through the edge on which it drains.
+    if (_this->insns.size() >= 2)
+        _this->operation_full_cycle = _this->vu.iss.clock.get_cycles();
+#endif
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    // VRF write port. One word per cycle, presented pipeline_latency cycles
+    // after the chunk that produced it, and retired strictly in order. The
+    // word written this cycle becomes the chaining credit the instruction's
+    // consumers read on the next one (Vu::vrf_previous_writes).
+    if (!_this->writebacks.empty() &&
+        _this->writebacks.front().ready_cycle <= _this->vu.iss.clock.get_cycles()
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+        && _this->vu.vrf_ready(_this->writebacks.front().insn)
+#endif
+        )
+    {
+        PendingInsn *pending = _this->writebacks.front().insn;
+        iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending->entry);
+        _this->writebacks.pop_front();
+        pending->vrf_writes_pending--;
+        pending->vrf_words_written++;
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+        // Extend upstream's drain horizon when VRF backpressure delayed the
+        // actual write. With no stall this equals its existing prediction.
+        int unit_class = insn->desc->is_ipu != 0;
+        _this->unit_busy_until[unit_class] = std::max<int64_t>(
+            _this->unit_busy_until[unit_class], _this->vu.iss.clock.get_cycles() + 2);
+#endif
+        // A narrowing or widening instruction takes two cycles per result
+        // word and only credits the second one (spatz_controller.sv,
+        // wrote_result_d against the toggling wrote_result_narrowing_q).
+        bool pulse = !insn->desc->elem_rate_shift || !(pending->vrf_words_written & 1);
+        _this->vu.vrf_write(pending, pulse);
+    }
+#endif
 
     // Release the instructions which finished draining through the FPU
     // pipeline (plus their completion latency). Their scoreboard entry is
@@ -72,7 +135,11 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     // behind them.
     for (auto it = _this->draining.begin(); it != _this->draining.end();)
     {
-        if ((*it)->timestamp <= _this->vu.iss.clock.get_cycles())
+        if ((*it)->timestamp <= _this->vu.iss.clock.get_cycles()
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+            && (*it)->vrf_writes_pending == 0
+#endif
+            )
         {
             // Notify vu so that it removes it from the pending instructions and updates the
             // scoreboard
@@ -99,7 +166,18 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     {
         PendingInsn *pending_insn = _this->insns.front();
         iss_insn_t *insn = _this->vu.iss.exec.get_insn(pending_insn->entry);
-        bool ready= _this->vu.insn_ready(pending_insn);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ) && defined(CONFIG_GVSOC_ISS_VLSU_V2)
+        int next_read = pending_insn->nb_bytes_done + _this->vu.nb_lanes * _this->vu.lane_width;
+        bool ready = _this->vu.insn_ready(pending_insn, next_read, false) &&
+            _this->writebacks.size() < size_t(pending_insn->pipeline_latency + 2);
+        // A fixed pipeline horizon is insufficient if older results are
+        // still blocked at the shared VRF write port.
+        if (pending_insn->nb_bytes_done == 0 && _this->last_unit_class != -1 &&
+            (insn->desc->is_ipu != 0) != _this->last_unit_class && !_this->writebacks.empty())
+            ready = false;
+#else
+        bool ready = _this->vu.insn_ready(pending_insn);
+#endif
 
         _this->trace.msg(vp::Trace::LEVEL_TRACE, "Check ready (pc: 0x%lx, id: %d, ready: %d)\n",
             insn->addr, pending_insn->id, ready);
@@ -145,14 +223,13 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 _this->event_pc.event((uint8_t *)&insn->addr);
                 _this->event_label.event_string(insn->desc->label, false);
 
-#ifdef CONFIG_GVSOC_STATS_ACTIVE
-                // Real execution starts now (first chunk); stamp it for the
-                // per-label duration accounted at Vu::insn_end.
-                if (_this->vu.stats_enabled && pending_insn->exec_start_cycle < 0)
+                // Real execution starts now (first chunk). The stamp feeds the
+                // per-label duration statistics and the observers' view of a
+                // dispatched instruction; it has no effect on timing.
+                if (pending_insn->exec_start_cycle < 0)
                 {
                     pending_insn->exec_start_cycle = _this->vu.iss.clock.get_cycles();
                 }
-#endif
 
                 unsigned int nb_elems = _this->vu.iss.csr.vl.value - _this->vu.iss.csr.vstart.value;
                 _this->total_size = nb_elems * _this->vu.iss.vector.sewb;
@@ -192,6 +269,23 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 _this->vstart + nb_elem_per_cycle);
 
             _this->vu.insn_commit(pending_insn, nb_elem_per_cycle * _this->vu.iss.vector.sewb);
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+            // The chunk's result word enters the unit's write pipeline now and
+            // reaches the VRF pipeline_latency+1 cycles later, where it becomes
+            // the write credit of this instruction. Instructions that write no
+            // vector register (stores, vsetvli) present nothing.
+            if (insn->sb_out_vreg_mask
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+                && (pending_insn->out_can_be_chained ||
+                    pending_insn->nb_bytes_done >= _this->total_size)
+#endif
+                )
+            {
+                _this->writebacks.push_back({pending_insn,
+                    _this->vu.iss.clock.get_cycles() + pending_insn->pipeline_latency + 1});
+                pending_insn->vrf_writes_pending++;
+            }
+#endif
 
             if (pending_insn->nb_bytes_done >= _this->total_size)
             {

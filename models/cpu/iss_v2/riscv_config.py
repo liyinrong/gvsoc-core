@@ -61,6 +61,12 @@ class RiscvVectorUnitConfig(Config):
     nb_outstanding_reqs: int = cfg_field(default=0, dump=True, desc=(
         "Number of outstanding requests per memory port of the Spatz vector LSU"
     ))
+    spatz_burst: bool = cfg_field(default=False, dump=True, desc=(
+        "True if the Spatz vector LSU issues unit-stride accesses as bursts"
+    ))
+    spatz_max_burst_words: int = cfg_field(default=1, dump=True, desc=(
+        "Longest Spatz vector LSU burst, in 32-bit words"
+    ))
 
 
 class RiscvBinaryConfig(Config):

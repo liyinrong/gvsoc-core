@@ -95,6 +95,14 @@ Vu::Vu(Iss &iss)
             insn->u.insn.stub_fast_handler = &Vu::load_store_handler<true>;
         }
 
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        // Snitch's fence also waits for the vector memory ops offloaded before it
+        if (iss_decoder_item_t *fence = iss.decode.get_insn("fence"))
+        {
+            fence->u.insn.stub_handler = &Vu::fence_handler;
+        }
+#endif
+
         this->isa_init();
     }
 
@@ -124,12 +132,31 @@ iss_reg_t Vu::load_store_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
     return iss_stub_handler<fast>(insn)(iss, insn, pc);
 }
 
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+// RTL snitch.sv: fence_stall also covers acc_mem_cnt_q, the vector loads and
+// stores accepted by Spatz and not yet completed (a store completes once all its
+// writes are acknowledged).
+iss_reg_t Vu::fence_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
+{
+    if (iss->arch.vu.nb_pending_vaccess)
+    {
+        iss->exec.insn_stall();
+        return pc;
+    }
+    return insn->stub_handler(iss, insn, pc);
+}
+#endif
+
 void Vu::reset(bool active)
 {
     if (active)
     {
         this->nb_pending_vaccess = 0;
         this->nb_pending_vstore = 0;
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+        this->vrf_cycle = -1;
+        this->vrf_writes = this->vrf_previous_writes = 0;
+#endif
 
         this->insn_id_table = (1 << this->queue_size) - 1;
 
@@ -158,6 +185,15 @@ PendingInsn *Vu::pending_insn_alloc(InsnEntry *entry)
     pending_insn->valid = true;
     pending_insn->entry = entry;
     pending_insn->nb_bytes_done = 0;
+    pending_insn->nb_bytes_contig = 0;
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+    pending_insn->vrf_writes_pending = 0;
+    pending_insn->vrf_words_written = 0;
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+    pending_insn->vrf_release_cycle = -1;
+    pending_insn->vrf_released_deps = 0;
+#endif
+#endif
 
     iss_insn_t *insn = this->iss.exec.get_insn(entry);
     // Chaining is controlled per instruction through the chaining factors:
@@ -338,6 +374,11 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
         else
         {
             this->stalled_insns.push(pending_insn);
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+            // A unit's input space can reopen without any instruction
+            // retiring, so nothing else would wake the FSM to drain this.
+            this->fsm_event.enable();
+#endif
         }
     }
 }
@@ -345,6 +386,10 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
 void Vu::insn_commit(PendingInsn *pending_insn, int size)
 {
     pending_insn->nb_bytes_done += size;
+    // Compute chunks commit in order, so its contiguous frontier advances in
+    // lockstep; a VLSU producer overwrites this field with its own frontier
+    // (its per-port bursts retire out of order).
+    pending_insn->nb_bytes_contig += size;
 }
 
 void Vu::insn_end(PendingInsn *pending_insn)
@@ -401,6 +446,18 @@ void Vu::insn_end(PendingInsn *pending_insn)
     // Clear this instruction in other instructions dependencies
     for (int i=0; i<this->queue_size; i++)
     {
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ) && defined(CONFIG_GVSOC_ISS_VLSU_V2)
+        // scoreboard_q observes the response on the next edge. Consumers
+        // evaluated later in this cycle must still see the old dependency.
+        auto &consumer = this->pending_insns[i];
+        int64_t cycle = this->iss.clock.get_cycles();
+        if (consumer.vrf_release_cycle != cycle)
+            consumer.vrf_released_deps = 0;
+        consumer.vrf_release_cycle = cycle;
+        consumer.vrf_released_deps |=
+            (this->insns_in_deps[i] | this->insns_out_deps[i]) &
+            (uint64_t(1) << pending_insn->id);
+#endif
         this->insns_in_deps[i] &= ~(1 << pending_insn->id);
         this->insns_out_deps[i] &= ~(1 << pending_insn->id);
     }
@@ -497,25 +554,20 @@ void Vu::isa_init()
 
 bool Vu::insn_ready(PendingInsn *insn)
 {
-    // Output hazards -- write-after-write and write-after-read alike -- block
-    // until the dependency retires: insns_out_deps holds both the writers and
-    // the readers of this instruction's destination registers. This is
-    // pessimistic against the RTL, whose scoreboard makes no distinction
-    // between hazard kinds at all: RAW, WAR and WAW deps land in one
-    // per-instruction bitmask and a single per-cycle gate lets any dependent
-    // port proceed whenever every dep accessed the VRF the previous cycle
-    // (spatz_controller.sv, sb_enable_o: &(~deps | wrote_result_q)), so both
-    // hazards chain for free there. Trailing rules approximating that (word
-    // trailing behind a memory producer, and behind a reader) were tried and
-    // removed: a live-code write-after-write always comes glued to the
-    // write-after-read on the value's consumer -- a pure rewrite means the
-    // first write was dead code -- so across the benchmark suite the rules
-    // only moved kernels below noise, while their calibration probes had to
-    // be written with artificial dead-write patterns. Better to implement
-    // the same chaining as the RTL -- one dep bitmask and a per-cycle
-    // accessed-last-cycle credit -- than to approximate hazard kinds
-    // separately.
-    if (this->insns_out_deps[insn->id] != 0)
+    // By default an instruction is checked one chunk past what it already
+    // processed. A store reads the register file once per request, so it
+    // checks each request's own read frontier through the overload below.
+    return this->insn_ready(insn, insn->nb_bytes_done + this->nb_lanes * this->lane_width);
+}
+
+bool Vu::insn_ready(PendingInsn *insn, int next_read, bool check_output)
+{
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ) && defined(CONFIG_GVSOC_ISS_VLSU_V2)
+    if (!this->vrf_ready(insn)) return false;
+#endif
+    // Memory issue and generic vector units keep whole-instruction output
+    // ordering. Spatz compute instead uses the registered VRF gate above.
+    if (check_output && this->insns_out_deps[insn->id] != 0)
     {
         this->trace.msg(vp::Trace::LEVEL_TRACE,
             "Instruction output-hazard dependency (id: %d, deps: 0x%lx)\n",
@@ -539,6 +591,45 @@ bool Vu::insn_ready(PendingInsn *insn)
 
     if (insn->in_can_be_chained)
     {
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ) && defined(CONFIG_GVSOC_ISS_VLSU_V2)
+        // The RTL gates a VRF port on its dependencies and chaining eligibility
+        // (spatz_controller.sv, sb_enable_o against the registered
+        // wrote_result_q). Any instruction whose deps are
+        // satisfied chains for free; one that is not writing any more leaves
+        // its consumers held until its response clears their dependency bit.
+        // This replaces the derived horizon the generic model used, which was
+        // a second estimate of the same edge: the producer's pipeline depth is
+        // already carried by the pulse, a unit writing its result word
+        // pipeline_latency+1 cycles after the chunk it belongs to.
+        this->vrf_tick();
+        while (deps_mask)
+        {
+            int dep_insn_id = __builtin_ctzll(deps_mask);
+            PendingInsn *dep_insn = &this->pending_insns[dep_insn_id];
+
+            if (!dep_insn->out_can_be_chained)
+                return false;
+
+            // Functional floor, independent of the credit: the elements this
+            // chunk reads must already be in the register file. A VLSU
+            // producer's bursts retire out of order across the ports, so the
+            // producer side is the contiguous committed prefix and not the raw
+            // byte count (see VuLsu::commit_range).
+            if (dep_insn->nb_bytes_contig * dep_insn->out_chaining_factor <
+                    next_read * insn->chaining_factor)
+            {
+                return false;
+            }
+
+            if ((this->vrf_previous_writes & (uint64_t(1) << dep_insn_id)) == 0)
+            {
+                return false;
+            }
+
+            deps_mask &= ~(uint64_t(1) << dep_insn_id);
+        }
+        return true;
+#else
         while (deps_mask)
         {
             int dep_insn_id = __builtin_ctzll(deps_mask);
@@ -553,9 +644,11 @@ bool Vu::insn_ready(PendingInsn *insn)
             // producer's FPU pipeline depth: the producer's result word is
             // only written pipeline_latency cycles after its operands
             // entered the unit (one chunk is processed per cycle, so the
-            // extra trailing distance is expressed in chunks).
+            // extra trailing distance is expressed in chunks). Keep the
+            // upstream gate for Ara and io-v1 Spatz, whose VLSU does not emit
+            // the per-cycle VRF credits used by the io-v2 path above.
             if (dep_insn->nb_bytes_done * dep_insn->out_chaining_factor <
-                    (insn->nb_bytes_done + chunk_size * (1 + dep_insn->pipeline_latency)) * insn->chaining_factor)
+                    (next_read + chunk_size * dep_insn->pipeline_latency) * insn->chaining_factor)
             {
                 // The producer cannot progress any further once fully
                 // committed; its remaining results become available as it
@@ -570,7 +663,7 @@ bool Vu::insn_ready(PendingInsn *insn)
 
                 float out_factor = dep_insn->out_chaining_factor != 0.0f ?
                     dep_insn->out_chaining_factor : 1.0f;
-                float base_needed = (insn->nb_bytes_done + chunk_size) *
+                float base_needed = next_read *
                     insn->chaining_factor / out_factor;
                 float avail = dep_insn->nb_bytes_done;
                 if (base_needed > avail)
@@ -584,6 +677,7 @@ bool Vu::insn_ready(PendingInsn *insn)
             deps_mask &= ~(1 << dep_insn_id);
         }
         return true;
+#endif
     }
 
     // Non-chainable consumer: blocked until its dependencies are released
@@ -612,6 +706,43 @@ bool Vu::insn_ready(PendingInsn *insn)
 
     return false;
 }
+
+#if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
+void Vu::vrf_tick()
+{
+    int64_t cycle = this->iss.clock.get_cycles();
+    if (this->vrf_cycle != cycle)
+    {
+        // A cycle in which nothing touched the VRF still consumed the credit:
+        // wrote_result_q only holds the writes of the immediately previous
+        // edge (spatz_controller.sv, wrote_result_q).
+        this->vrf_previous_writes = this->vrf_cycle == cycle - 1 ? this->vrf_writes : 0;
+        this->vrf_cycle = cycle;
+        this->vrf_writes = 0;
+    }
+}
+
+#if defined(CONFIG_GVSOC_ISS_VLSU_V2)
+bool Vu::vrf_ready(PendingInsn *insn)
+{
+    this->vrf_tick();
+    uint64_t deps = this->insns_in_deps[insn->id] | this->insns_out_deps[insn->id];
+    if (insn->vrf_release_cycle == this->vrf_cycle)
+        deps |= insn->vrf_released_deps;
+    // spatz_controller.sv's sb_enable_o gates every VRF port, including
+    // writeback, on the previous cycle's registered producer writes.
+    return deps == 0 ||
+        (insn->in_can_be_chained && (deps & ~this->vrf_previous_writes) == 0);
+}
+#endif
+
+void Vu::vrf_write(PendingInsn *insn, bool pulse)
+{
+    this->vrf_tick();
+    if (pulse)
+        this->vrf_writes |= uint64_t(1) << insn->id;
+}
+#endif
 
 void Vu::dump_regs_to_trace(iss_insn_t *insn, PendingInsn *pending_insn, int nb_elem, bool is_out)
 {
@@ -695,12 +826,21 @@ static bool vsetvli_needs_drain(Iss *iss, iss_insn_t *insn)
 template<bool fast>
 iss_reg_t Vu::vector_insn_stub_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
 {
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+    // Spatz's controller input buffer is one held entry (spatz_controller.sv
+    // fall_through_register), so an instruction waiting there is already
+    // enough to stall the next one; it must not become a four-entry queue.
+    bool dispatch_buffer_full = !iss->arch.vu.stalled_insns.empty();
+#endif
     // We stall the instruction if the ara queue is full, or if it is a
     // config-changing vsetvli and the queue is not empty (see
     // vsetvli_needs_drain): the vsetvli's csr update lands immediately and
     // would otherwise corrupt the queued ops that still read the old
     // configuration.
     if (iss->arch.vu.queue_is_full() ||
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+        dispatch_buffer_full ||
+#endif
         (insn->decoder_item->u.insn.block_id == -1
          && !iss->arch.vu.queue_is_empty()
          && vsetvli_needs_drain(iss, insn)))
