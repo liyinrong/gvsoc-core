@@ -58,6 +58,19 @@ vp::IoReqStatus IoV2BeatAdapter::req_handler(vp::Block *__this, vp::IoReq *req)
         return vp::IO_REQ_GRANTED;
     }
 
+    // Reads and pass-through traffic share one downstream request port.
+    // Keep its denied owner stable until that owner's synchronous retry.
+    if (self->sub_read_denied || (self->denied_pass_req != nullptr &&
+                                  !(self->retrying_pass && self->denied_pass_req == req)))
+    {
+        self->local_pass_denied = true;
+        return vp::IO_REQ_DENIED;
+    }
+    if (self->retrying_pass && self->denied_pass_req == req)
+    {
+        self->denied_pass_req = nullptr;
+    }
+
     // ATOMICS (get_is_write() is true for every non-READ opcode, but only
     // opcode == WRITE follows the per-burst ack contract): they need response
     // data back in the master's own object, so they keep the classic
@@ -66,6 +79,8 @@ vp::IoReqStatus IoV2BeatAdapter::req_handler(vp::Block *__this, vp::IoReq *req)
     if (req->get_opcode() != vp::WRITE)
     {
         vp::IoReqStatus st = self->out.req(req);
+        if (st == vp::IO_REQ_DENIED)
+            self->denied_pass_req = req;
         if (st == vp::IO_REQ_DONE)
         {
             // Relay the inline completion as an async single resp at
@@ -145,6 +160,7 @@ vp::IoReqStatus IoV2BeatAdapter::req_handler(vp::Block *__this, vp::IoReq *req)
     }
     if (st == vp::IO_REQ_DENIED)
     {
+        self->denied_pass_req = req;
         // Ownership never transferred: roll the framing bookkeeping back —
         // the master re-sends this same beat from retry().
         self->in_flight.erase(req);
@@ -264,19 +280,40 @@ void IoV2BeatAdapter::retry_handler(vp::Block *__this, vp::IoRetryChannel channe
 
     // A held downstream read sub-request can now be re-issued. The io_v2
     // contract requires the re-send to happen synchronously inside retry().
-    if (self->sub_read_denied)
+    self->output_retry_active = true;
+    if (self->sub_read_denied && channel != vp::IO_RETRY_WRITE)
     {
+        vp::IoReq *req = self->denied_read_req;
         self->sub_read_denied = false;
-        self->issue_sub_read(self->denied_job);
-        self->issue_pending_sub_reads();
-        self->reschedule_fsm();
+        self->denied_read_req = nullptr;
+        self->issue_sub_read(self->denied_job, req);
     }
+    else if (self->denied_pass_req != nullptr && channel != vp::IO_RETRY_READ)
+    {
+        self->retrying_pass = true;
+        self->in.retry(vp::IO_RETRY_WRITE);
+        self->retrying_pass = false;
+    }
+    self->output_retry_active = false;
 
-    // Forward upstream too: the beat master may have its own DENIED writes to
-    // re-send.
-    self->in.retry(channel);
+    // Local denials are independent of the downstream retry's channel. Give
+    // an already waiting writer priority over starting another sub-read.
+    self->retry_local_pass();
+    self->issue_pending_sub_reads();
+    self->reschedule_fsm();
 }
 
+void IoV2BeatAdapter::retry_local_pass()
+{
+    if (this->local_pass_denied && !this->sub_read_denied && this->denied_pass_req == nullptr &&
+        !this->output_retry_active)
+    {
+        this->local_pass_denied = false;
+        this->output_retry_active = true;
+        this->in.retry(vp::IO_RETRY_WRITE);
+        this->output_retry_active = false;
+    }
+}
 
 void IoV2BeatAdapter::enqueue_read_burst(vp::IoReq *req)
 {
@@ -306,8 +343,7 @@ void IoV2BeatAdapter::enqueue_read_burst(vp::IoReq *req)
     }
 }
 
-
-void IoV2BeatAdapter::issue_sub_read(const SubReadJob &job)
+void IoV2BeatAdapter::issue_sub_read(const SubReadJob &job, vp::IoReq *retry_req)
 {
     // Each in-flight sub-read needs its own object so several can coexist
     // downstream. Drawn from the beat allocator: its co-allocated payload
@@ -315,19 +351,26 @@ void IoV2BeatAdapter::issue_sub_read(const SubReadJob &job)
     // the same object is then forwarded upstream as the response beat, where
     // the terminal master frees it. data is the allocator's payload and is
     // never repointed.
-    vp::IoReq *r = this->beat_allocator->alloc();
-    r->prepare();
-    r->set_addr(job.addr);
-    r->set_size(job.beat_bytes);
-    r->set_is_write(false);
-    r->is_first = true;
-    r->is_last  = true;
-    r->burst_id = -1;
-    // Self-correlator for a BEAT downstream (form 3), whose distinct response
-    // beats reference this sub-read via initiator. Overwritten with the
-    // upstream master's initiator at emit time (emit_beat).
-    r->initiator = r;
+    vp::IoReq *r = retry_req;
+    if (r == nullptr)
+    {
+        ++this->read_response_slots;
+        r = this->beat_allocator->alloc();
+        r->prepare();
+        r->set_addr(job.addr);
+        r->set_size(job.beat_bytes);
+        r->set_is_write(false);
+        r->is_first = true;
+        r->is_last = true;
+        r->burst_id = -1;
+        // Self-correlator for a BEAT downstream (form 3), whose distinct response
+        // beats reference this sub-read via initiator. Overwritten with the
+        // upstream master's initiator at emit time (emit_beat).
+        r->initiator = r;
+    }
 
+    // A synchronous retry consumes this cycle's read issue opportunity too.
+    this->read_issue_last_cycle = this->clock.get_cycles();
     vp::IoReqStatus st = this->out.req(r);
 
     if (st == vp::IO_REQ_DENIED)
@@ -337,7 +380,7 @@ void IoV2BeatAdapter::issue_sub_read(const SubReadJob &job)
         // so it lives in denied_job now and is not lost.
         this->sub_read_denied = true;
         this->denied_job = job;
-        r->free();
+        this->denied_read_req = r;
         return;
     }
 
@@ -369,9 +412,9 @@ void IoV2BeatAdapter::issue_pending_sub_reads()
     {
         return;
     }
-    if (this->sub_read_denied
-        || (int)this->sub_inflight.size() >= this->max_sub_outstanding
-        || this->read_jobs.empty())
+    if (this->sub_read_denied || this->denied_pass_req != nullptr || this->local_pass_denied ||
+        this->output_retry_active || this->read_response_slots >= this->max_sub_outstanding ||
+        this->read_jobs.empty())
     {
         return;
     }
@@ -674,11 +717,10 @@ void IoV2BeatAdapter::emit_beat(const PendingBeat &ev)
         this->held_is_ours = true;
         return;
     }
+    --this->read_response_slots;
 }
 
-
-void IoV2BeatAdapter::resp_retry_in_handler(vp::Block *__this,
-                                            vp::IoRetryChannel /*channel*/)
+void IoV2BeatAdapter::resp_retry_in_handler(vp::Block *__this, vp::IoRetryChannel channel)
 {
     auto *self = static_cast<IoV2BeatAdapter *>(__this);
     if (!self->resp_held)
@@ -687,6 +729,9 @@ void IoV2BeatAdapter::resp_retry_in_handler(vp::Block *__this,
     }
     // The io_v2 contract requires the re-send to happen synchronously inside the
     // retry callback.
+    const bool read = !self->held_req->get_is_write();
+    if (channel != vp::IO_RETRY_ANY && channel != (read ? vp::IO_RETRY_READ : vp::IO_RETRY_WRITE))
+        return;
     if (self->in.resp(self->held_req) == vp::IO_RESP_DENIED)
     {
         // Still not ready — keep holding and wait for the next resp_retry.
@@ -694,6 +739,8 @@ void IoV2BeatAdapter::resp_retry_in_handler(vp::Block *__this,
     }
     self->resp_held = false;
     self->held_req = nullptr;
+    if (read)
+        --self->read_response_slots;
     // Resume draining the rest of the pending beats (on the next cycle — the
     // master accepts one beat per cycle).
     self->reschedule_fsm();
@@ -744,8 +791,9 @@ void IoV2BeatAdapter::reschedule_fsm()
     }
     // A queued read sub-request that can still be issued (room in the
     // in-flight window and not held on back-pressure) wants the next cycle.
-    if (!this->read_jobs.empty() && !this->sub_read_denied
-        && (int)this->sub_inflight.size() < this->max_sub_outstanding)
+    if (!this->read_jobs.empty() && !this->sub_read_denied && this->denied_pass_req == nullptr &&
+        !this->local_pass_denied && !this->output_retry_active &&
+        this->read_response_slots < this->max_sub_outstanding)
     {
         next = std::min(next, now + 1);
     }
@@ -842,6 +890,14 @@ void IoV2BeatAdapter::reset(bool active)
         }
         this->sub_inflight.clear();
         this->sub_read_denied = false;
+        if (this->denied_read_req != nullptr)
+            this->denied_read_req->free();
+        this->denied_read_req = nullptr;
+        this->denied_pass_req = nullptr;
+        this->retrying_pass = false;
+        this->output_retry_active = false;
+        this->local_pass_denied = false;
+        this->read_response_slots = 0;
         // Drop any held (back-pressured) beat — a held read beat and a held
         // write ack are allocator-backed and ours to free; a held atomic is
         // the master's own object and is left alone.

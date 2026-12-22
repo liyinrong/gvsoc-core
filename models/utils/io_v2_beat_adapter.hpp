@@ -173,7 +173,8 @@ private:
 
     // Read path.
     void enqueue_read_burst(vp::IoReq *req);
-    void issue_sub_read(const SubReadJob &job);
+    void issue_sub_read(const SubReadJob &job, vp::IoReq *retry_req = nullptr);
+    void retry_local_pass();
     void issue_pending_sub_reads();
     void drain_completed_sub_reads();
     void complete_sub_read(const SubReadJob &job, vp::IoReq *beat,
@@ -245,11 +246,25 @@ private:
     // at least the downstream round-trip latency to sustain 1 beat/cycle; sized
     // generously so high-latency paths (e.g. router_latency=10) don't bottleneck.
     int max_sub_outstanding = 32;
+    // Reserve payload storage before issuing a read. A completed sub-read
+    // retains its slot until the upstream accepts the response, including
+    // while that response is denied. Downstream completion cannot overflow
+    // the queue or depend on upstream response readiness.
+    int read_response_slots = 0;
 
     // A sub-read DENIED by the downstream is held here and re-issued from the
     // retry() callback; no further sub-reads are issued until it is accepted.
     bool sub_read_denied = false;
     SubReadJob denied_job;
+    vp::IoReq *denied_read_req = nullptr;
+    // The shared output keeps one denied owner. Pass-through requests remain
+    // upstream-owned and may only be offered again from their matching retry.
+    vp::IoReq *denied_pass_req = nullptr;
+    bool retrying_pass = false;
+    bool output_retry_active = false;
+    // A write/atomic denied here behind a read needs our own WRITE retry,
+    // even if the downstream resumes with a READ-only notification.
+    bool local_pass_denied = false;
 
     // Response-path back-pressure: the upstream master (e.g. a beat router
     // arbitrating its per-input response channel) refused our most recent
