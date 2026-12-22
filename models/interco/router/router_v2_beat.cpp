@@ -289,6 +289,8 @@ public:
     {
         vp::IoReq *req;
         BurstEntry *slot_idx;
+        // First cycle the beat may be forwarded: arrival + cfg.latency.
+        int64_t ready_cycle;
     };
     // The queued beats of one channel, in order. Reads and writes queue apart
     // ([0]=read, [1]=write; all on [0] with shared_rw_channel), as the address
@@ -1429,7 +1431,7 @@ vp::IoReqStatus RouterBeat::req_muxed(vp::Block *__this, vp::IoReq *req, int por
 
     InputPort::Queue &queue = in->queue[(*slot_idx).channel];
     bool was_empty = queue.pending.empty();
-    queue.pending.push_back(InputPort::PendingBeat{req, slot_idx});
+    queue.pending.push_back(InputPort::PendingBeat{req, slot_idx, now + _this->cfg.latency});
     in->pending_bytes += fifo_cost;
     in->pending_reads += is_write ? 0 : 1;
     if (was_empty)
@@ -1478,6 +1480,7 @@ bool RouterBeat::is_candidate(InputPort *in, OutputPort *out, int ch, int64_t no
 {
     InputPort::Queue &queue = in->queue[ch];
     if (queue.pending.empty()) return false;
+    if (queue.pending.front().ready_cycle > now) return false;
     if (!this->cfg.combinational)
     {
         if (queue.head_cycle.get() >= now) return false;
@@ -1946,6 +1949,7 @@ void RouterBeat::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 
         InputPort::PendingBeat head = queue.pending.front();
         vp::IoReq *beat = head.req;
+        if (head.ready_cycle > now) continue;
 
         // ClockedSignal gate: head must have been committed to a prior cycle.
         // Combinational mode: a beat may go in the cycle it arrived.

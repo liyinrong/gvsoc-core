@@ -186,7 +186,9 @@ class RouterConfig(Config, HasSize):
         backpressure variants.
     latency : int
         Per-router latency in cycles, applied on every request on top of any
-        per-mapping latency. Used by the bandwidth and backpressure variants.
+        per-mapping latency. Used by the bandwidth and backpressure variants;
+        the beat variant holds each beat that many cycles before it may be
+        forwarded, throughput unchanged.
     width : int
         Beat width in bytes. Required by the beat variant (beats with
         ``size > width`` are rejected as ``IO_RESP_INVALID``).
@@ -414,7 +416,7 @@ class Router(gvsoc.systree.Component):
        :header: Field, untimed, bandwidth, backpressure, beat
        :widths: auto
 
-       ``latency``,                –, yes, yes, –
+       ``latency``,                –, yes, yes, yes
        ``bandwidth``,              –, yes, yes, –
        ``shared_rw_channel``,      –, yes, yes, yes
        ``width``,                  –, –,   –,   yes
