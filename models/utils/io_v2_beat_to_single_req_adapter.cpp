@@ -71,6 +71,7 @@ IoV2BeatToSingleReqAdapter::IoV2BeatToSingleReqAdapter(vp::ComponentConf &config
     {
         this->max_sub_outstanding = (int)this->cfg.max_sub_reads;
     }
+    this->max_read_beats = std::max(0, (int)this->cfg.max_read_beats);
 
     if (this->cfg.read_lane_width > 0)
     {
@@ -478,6 +479,10 @@ void IoV2BeatToSingleReqAdapter::issue_pending_sub_reads()
     {
         return;
     }
+    if (this->read_beats_full(now))
+    {
+        return;
+    }
     // Both lane queues need room (read_lane_width); the fsm ticks every cycle
     // while bursts remain, so it comes back once one frees.
     if (!this->read_lanes.empty() && this->read_lanes_ready(now) > now)
@@ -485,6 +490,37 @@ void IoV2BeatToSingleReqAdapter::issue_pending_sub_reads()
         return;
     }
     this->issue_one_sub_read();
+}
+
+
+int IoV2BeatToSingleReqAdapter::read_beats_held()
+{
+    return (int)(this->issued.size() + this->read_pending.size())
+        + (this->held_read != nullptr ? 1 : 0);
+}
+
+
+void IoV2BeatToSingleReqAdapter::read_beat_taken()
+{
+    int64_t now = this->clock.get_cycles();
+    if (now != this->read_beat_taken_cycle)
+    {
+        this->read_beat_taken_cycle = now;
+        this->read_beats_taken = 0;
+    }
+    this->read_beats_taken++;
+}
+
+
+bool IoV2BeatToSingleReqAdapter::read_beats_full(int64_t now)
+{
+    if (this->max_read_beats == 0)
+    {
+        return false;
+    }
+    // A slot freed this cycle is only free from the next one.
+    int taken_now = now == this->read_beat_taken_cycle ? this->read_beats_taken : 0;
+    return this->read_beats_held() + taken_now >= this->max_read_beats;
 }
 
 
@@ -627,6 +663,7 @@ void IoV2BeatToSingleReqAdapter::emit_read_beat(const ReadyBeat &rb)
         this->held_read_last = last;
         return;
     }
+    this->read_beat_taken();
 
     if (last)
     {
@@ -868,6 +905,7 @@ void IoV2BeatToSingleReqAdapter::resp_retry_in_handler(vp::Block *__this,
         bool last = self->held_read_last;
         self->held_read = nullptr;
         self->held_read_last = false;
+        self->read_beat_taken();
         if (last)
         {
             self->on_read_burst_complete();   // release the in-flight slot
@@ -979,7 +1017,8 @@ void IoV2BeatToSingleReqAdapter::reschedule_fsm()
     // A burst still to issue (head of the issue chain; room in the window, not
     // held) wants the next cycle.
     if (!this->issue_bursts.empty() && !this->sub_read_denied
-        && (int)this->issued.size() < this->max_sub_outstanding)
+        && (int)this->issued.size() < this->max_sub_outstanding
+        && (this->max_read_beats == 0 || this->read_beats_held() < this->max_read_beats))
     {
         next = std::min(next, now + 1);
     }
@@ -1132,6 +1171,8 @@ void IoV2BeatToSingleReqAdapter::reset(bool active)
         this->held_ack_owned = false;
         this->read_last_sched_cycle = -1;
         this->read_issue_last_cycle = -1;
+        this->read_beat_taken_cycle = -1;
+        this->read_beats_taken = 0;
         if (this->fsm_event.is_enqueued())
         {
             this->fsm_event.cancel();

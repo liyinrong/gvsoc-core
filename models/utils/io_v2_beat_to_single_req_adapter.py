@@ -59,6 +59,13 @@ class IoV2BeatToSingleReqAdapterConfig(Config):
         "which also keeps the responses in order behind a fabric reaching targets "
         "of different latencies."
     ))
+    max_read_beats: int = cfg_field(default=0, dump=True, desc=(
+        "Maximum number of read beats between the memory and the master: issued "
+        "downstream, answered or back-pressured, until the master takes them. A slot "
+        "freed in one cycle can be refilled from the next. The RTL axi_to_mem holds "
+        "1 + BufDepth such beats in its response buffer. 0 (default) sets no limit "
+        "(max_sub_reads still bounds the sub-reads the memory has not answered)."
+    ))
     read_latency: int = cfg_field(default=0, dump=True, desc=(
         "Cycles added to every read response beat, on top of the latency reported by the "
         "downstream. It is a pipeline delay: it shifts the response stream without "
@@ -91,14 +98,15 @@ class IoV2BeatToSingleReqAdapter(Component):
     def __init__(self, parent: Component, name: str, beat_width: int,
                  max_read_bursts: int = 4, max_sub_reads: int = 32, read_latency: int = 0, write_latency: int = 0,
                  write_burst_half_cycles: int = 0, read_lane_width: int = 0,
-                 read_bursts_until_issued: bool = False):
+                 read_bursts_until_issued: bool = False, max_read_beats: int = 0):
         super().__init__(parent, name, config=IoV2BeatToSingleReqAdapterConfig(
             beat_width=beat_width, max_read_bursts=max_read_bursts,
             max_sub_reads=max_sub_reads,
             read_latency=read_latency, write_latency=write_latency,
             write_burst_half_cycles=write_burst_half_cycles,
             read_lane_width=read_lane_width,
-            read_bursts_until_issued=read_bursts_until_issued))
+            read_bursts_until_issued=read_bursts_until_issued,
+            max_read_beats=max_read_beats))
         self.set_component('utils.io_v2_beat_to_single_req_adapter')
         self._beat_width = beat_width
 

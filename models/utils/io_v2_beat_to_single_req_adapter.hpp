@@ -22,7 +22,9 @@
  *   The number of read bursts in flight (accepted but not yet fully delivered) is
  *   bounded by `max_read_bursts` (default 4, the HW r_id FIFO depth): when the
  *   bound is hit the read request channel is back-pressured (IO_REQ_DENIED), and
- *   in.retry() is raised when a burst completes and frees a slot.
+ *   in.retry() is raised when a burst completes and frees a slot. `max_read_beats`
+ *   (off by default) bounds the read beats between the memory and the master, so
+ *   a master slow to take them stalls issuing (the RTL axi_to_mem response buffer).
  *
  *   Because a single-req slave is in-order (a valid burst maps to one output, and
  *   the io_v2 response comes back on the very object sent), the adapter does NOT
@@ -350,6 +352,17 @@ private:
     // from a master-owned atomic round-trip (left alone).
     vp::IoReq *held_read = nullptr;
     bool held_read_last = false;
+    // Read beats between the memory and the master (cfg.max_read_beats, 0 = no
+    // limit): issued, answered or held, until the master takes them. A slot freed
+    // in cycle t can be refilled from t + 1, like a FIFO's registered full flag.
+    int max_read_beats = 0;
+    int64_t read_beat_taken_cycle = -1;
+    int read_beats_taken = 0;
+    int read_beats_held();
+    // The master took a read beat: count it against this cycle.
+    void read_beat_taken();
+    // No sub-read may be issued this cycle for max_read_beats.
+    bool read_beats_full(int64_t now);
     vp::IoReq *held_ack = nullptr;
     bool held_ack_owned = false;
 
