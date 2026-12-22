@@ -61,6 +61,9 @@ class RiscvVectorUnitConfig(Config):
     nb_outstanding_reqs: int = cfg_field(default=0, dump=True, desc=(
         "Number of outstanding requests per memory port of the Spatz vector LSU"
     ))
+    reduction_exclusive: bool = cfg_field(default=False, dump=True, desc=(
+        "True if a Spatz reduction holds the VFU alone, as the RTL reduction rule does"
+    ))
     spatz_burst: bool = cfg_field(default=False, dump=True, desc=(
         "True if the Spatz vector LSU issues unit-stride accesses as bursts"
     ))

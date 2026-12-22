@@ -63,6 +63,7 @@ Vu::Vu(Iss &iss)
         this->nb_ipus = this->nb_lanes;
     }
     this->lane_width = iss.cfg.vu.lane_width;
+    this->reduction_exclusive = iss.cfg.vu.reduction_exclusive;
     this->blocks.resize(Vu::nb_blocks);
     this->blocks[Vu::vlsu_id] = new VuLsu(*this, iss);
     this->blocks[Vu::vfpu_id] = new VuCompute(*this, "vfpu");

@@ -54,6 +54,8 @@ void VuCompute::reset(bool active)
 #ifdef CONFIG_GVSOC_ISS_USE_SPATZ
         this->operation_full_cycle = -1;
         this->writebacks.clear();
+        this->reduction_running = nullptr;
+        this->reduction_done_cycle = -1;
 #endif
         this->event_active.event(&zero);
         this->last_unit_class = -1;
@@ -87,6 +89,23 @@ void VuCompute::enqueue_insn(PendingInsn *pending_insn)
     this->insns.push(pending_insn);
     this->fsm_event.enable();
 }
+
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+bool VuCompute::reduction_blocks(PendingInsn *pending_insn, iss_insn_t *insn)
+{
+    if (!this->vu.reduction_exclusive || pending_insn->nb_bytes_done != 0)
+    {
+        return false;
+    }
+    // The next instruction is presented the cycle after reduction_done.
+    if (this->reduction_running != nullptr ||
+        this->reduction_done_cycle == (int64_t)this->vu.iss.clock.get_cycles())
+    {
+        return true;
+    }
+    return insn->desc->is_reduction && !this->writebacks.empty();
+}
+#endif
 
 void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 {
@@ -141,6 +160,13 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
 #endif
             )
         {
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+            if (*it == _this->reduction_running)
+            {
+                _this->reduction_running = nullptr;
+                _this->reduction_done_cycle = _this->vu.iss.clock.get_cycles();
+            }
+#endif
             // Notify vu so that it removes it from the pending instructions and updates the
             // scoreboard
             _this->vu.insn_end(*it);
@@ -174,6 +200,8 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         // still blocked at the shared VRF write port.
         if (pending_insn->nb_bytes_done == 0 && _this->last_unit_class != -1 &&
             (insn->desc->is_ipu != 0) != _this->last_unit_class && !_this->writebacks.empty())
+            ready = false;
+        if (_this->reduction_blocks(pending_insn, insn))
             ready = false;
 #else
         bool ready = _this->vu.insn_ready(pending_insn);
@@ -308,6 +336,12 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 _this->unit_busy_until[unit_class] = pending_insn->commit_done_cycle +
                     pending_insn->pipeline_latency + 3;
                 _this->draining.push_back(pending_insn);
+#ifdef CONFIG_GVSOC_ISS_USE_SPATZ
+                if (_this->vu.reduction_exclusive && insn->desc->is_reduction)
+                {
+                    _this->reduction_running = pending_insn;
+                }
+#endif
             }
 
         }

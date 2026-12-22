@@ -370,6 +370,9 @@ typedef struct iss_decoder_insn_s
     // cycles at vl=16, 35.2 at vl=32, 43.2 at vl=64 -> 0.27 cycles/element
     // plus a constant ~26.
     int elem_rate_boost = 0;
+    // vred*/vfred*/vfwred*: Spatz's VFU runs a reduction alone (see
+    // VuCompute::reduction_blocks).
+    int is_reduction = 0;
     // FPU pipeline class, used to derive the fpnew pipeline depth (the
     // per-format register stages of the spatz timing configuration).
     // 0: not an FPU op (or covered by its own timing model, e.g.

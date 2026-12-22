@@ -156,6 +156,12 @@ private:
     // (spill_register_flushable.sv: b_fill = a_drain && !ready_i), so the
     // credit only comes back the cycle after.
     int64_t operation_full_cycle = -1;
+    // Upstream spatz_vfu.sv: a reduction starts only once the FPU is idle
+    // (Reduction_Wait on is_fpu_busy), and the VFU pops it, so the next
+    // instruction can start, only on reduction_done at its writeback.
+    PendingInsn *reduction_running = nullptr;
+    int64_t reduction_done_cycle = -1;
+    bool reduction_blocks(PendingInsn *pending_insn, iss_insn_t *insn);
     // Result words already executed but not yet presented to the VRF. The VFU
     // has one write port writing one word per cycle, and releases a result
     // only once that port can take it (spatz_vfu.sv, normal_result_ready
@@ -1123,6 +1129,9 @@ public:
     int nb_ipus;
     // Width in bits of one lane
     int lane_width;
+    // Spatz VFU reduction rule (vu/reduction_exclusive), see
+    // VuCompute::reduction_blocks.
+    bool reduction_exclusive;
 
     // Number of pending vector loads and stores in spatz. Use to synchronize with snitch memory
     // accesses
