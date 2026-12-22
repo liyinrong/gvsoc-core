@@ -702,17 +702,17 @@ class Rv32a(IsaSubset):
 
     def __init__(self):
         super().__init__(name='rv32a', instrs=[
-            Instr('lr.w',       Format_LRES,  '00010 -- 00000 ----- 010 ----- 0101111'),
-            Instr('sc.w',       Format_AMO,   '00011 -- ----- ----- 010 ----- 0101111'),
-            Instr('amoswap.w',  Format_AMO,   '00001 -- ----- ----- 010 ----- 0101111'),
-            Instr('amoadd.w' ,  Format_AMO,   '00000 -- ----- ----- 010 ----- 0101111'),
-            Instr('amoxor.w' ,  Format_AMO,   '00100 -- ----- ----- 010 ----- 0101111'),
-            Instr('amoand.w' ,  Format_AMO,   '01100 -- ----- ----- 010 ----- 0101111'),
-            Instr('amoor.w'  ,  Format_AMO,   '01000 -- ----- ----- 010 ----- 0101111'),
-            Instr('amomin.w' ,  Format_AMO,   '10000 -- ----- ----- 010 ----- 0101111'),
-            Instr('amomax.w' ,  Format_AMO,   '10100 -- ----- ----- 010 ----- 0101111'),
-            Instr('amominu.w',  Format_AMO,   '11000 -- ----- ----- 010 ----- 0101111'),
-            Instr('amomaxu.w',  Format_AMO,   '11100 -- ----- ----- 010 ----- 0101111')
+            Instr('lr.w',       Format_LRES,  '00010 -- 00000 ----- 010 ----- 0101111', tags=["load"]),
+            Instr('sc.w',       Format_AMO,   '00011 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amoswap.w',  Format_AMO,   '00001 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amoadd.w' ,  Format_AMO,   '00000 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amoxor.w' ,  Format_AMO,   '00100 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amoand.w' ,  Format_AMO,   '01100 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amoor.w'  ,  Format_AMO,   '01000 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amomin.w' ,  Format_AMO,   '10000 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amomax.w' ,  Format_AMO,   '10100 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amominu.w',  Format_AMO,   '11000 -- ----- ----- 010 ----- 0101111', tags=["load"]),
+            Instr('amomaxu.w',  Format_AMO,   '11100 -- ----- ----- 010 ----- 0101111', tags=["load"])
         ], includes=[
             '<cpu/iss/include/isa/rv32a.hpp>',
         ])
@@ -744,8 +744,8 @@ class Rv32f(IsaSubset):
 
     def __init__(self):
         super().__init__(name='rvf', instrs=[
-            Insn('------- ----- ----- 010 ----- 0000111', 'flw',       FL('s'),            fast_handler=True, tags=["fload", 'fp_op']),
-            Insn('------- ----- ----- 010 ----- 0100111', 'fsw',       FS('s'),            fast_handler=True, tags=['fp_op']),
+            Insn('------- ----- ----- 010 ----- 0000111', 'flw',       FL('s'),            fast_handler=True, tags=['load', "fload", 'fp_op']),
+            Insn('------- ----- ----- 010 ----- 0100111', 'fsw',       FS('s'),            fast_handler=True, tags=['store', 'fp_op']),
             Insn('-----00 ----- ----- --- ----- 1000011', 'fmadd.s',   F_FFF('s', ui12_3), tags=['fmadd', 'fp_op']),
             Insn('-----00 ----- ----- --- ----- 1000111', 'fmsub.s',   F_FFF('s', ui12_3), tags=['fmadd', 'fp_op']),
             Insn('-----00 ----- ----- --- ----- 1001011', 'fnmsub.s',  F_FFF('s', ui12_3), tags=['fmadd', 'fp_op']),
@@ -791,7 +791,7 @@ class Rv32d(IsaSubset):
     def __init__(self):
         super().__init__(name='rvd', instrs=[
             Insn('------- ----- ----- 011 ----- 0000111', 'fld',       FL('d'),            fast_handler=True, tags=['load', "fload", 'fp_op']),
-            Insn('------- ----- ----- 011 ----- 0100111', 'fsd',       FS('d'),            fast_handler=True, tags=['fp_op']),
+            Insn('------- ----- ----- 011 ----- 0100111', 'fsd',       FS('d'),            fast_handler=True, tags=['store', 'fp_op']),
             Insn('-----01 ----- ----- --- ----- 1000011', 'fmadd.d',   F_FFF('d', ui12_3), tags=['fmadd', 'fp_op']),
             Insn('-----01 ----- ----- --- ----- 1000111', 'fmsub.d',   F_FFF('d', ui12_3), tags=['fmadd', 'fp_op']),
             Insn('-----01 ----- ----- --- ----- 1001011', 'fnmsub.d',  F_FFF('d', ui12_3), tags=['fmadd', 'fp_op']),
@@ -945,7 +945,7 @@ class Rv32c(IsaSubset):
             Instr('c.unimp',    Format_CI1, '000 000 000 00 000 00'),
             Instr('c.addi4spn', Format_CIW, '000 --- --- -- --- 00', fast_handler=True),
             Instr('c.lw',       Format_CL,  '010 --- --- -- --- 00', fast_handler=True, tags=["load"]),
-            Instr('c.sw',       Format_CS,  '110 --- --- -- --- 00', fast_handler=True),
+            Instr('c.sw',       Format_CS,  '110 --- --- -- --- 00', fast_handler=True, tags=["store"]),
             Instr('c.nop',      Format_CI1, '000 000 000 00 000 01', fast_handler=True),
             Instr('c.addi',     Format_CI1, '000 --- --- -- --- 01', fast_handler=True),
             Instr('c.jal',      Format_CJ1, '001 --- --- -- --- 01', tags=["branch"], fast_handler=True, decode='jal_decode'),
@@ -969,11 +969,11 @@ class Rv32c(IsaSubset):
             Instr('c.ebreak',   Format_CR,  '100 100 000 00 000 10'),
             Instr('c.jalr',     Format_CR3, '100 1-- --- 00 000 10', tags=["branch"], fast_handler=True),
             Instr('c.add',      Format_CR,  '100 1-- --- -- --- 10', fast_handler=True),
-            Instr('c.swsp',     Format_CSS, '110 --- --- -- --- 10', fast_handler=True),
+            Instr('c.swsp',     Format_CSS, '110 --- --- -- --- 10', fast_handler=True, tags=["store"]),
             RvcReserved('c.jr.rsv',         '100 000 000 00 000 10'),
             Instr('c.flwsp',    Format_FCI3, '011 --- --- -- --- 10', fast_handler=True, tags=['load', "fload"], isa_tags=['cf']),
-            Instr('c.fswsp',    Format_FCSS, '111 --- --- -- --- 10', fast_handler=True, isa_tags=['cf']),
-            Instr('c.fsw',      Format_FCS,  '111 --- --- -- --- 00', fast_handler=True, isa_tags=['cf']),
+            Instr('c.fswsp',    Format_FCSS, '111 --- --- -- --- 10', fast_handler=True, tags=["store"], isa_tags=['cf']),
+            Instr('c.fsw',      Format_FCS,  '111 --- --- -- --- 00', fast_handler=True, tags=["store"], isa_tags=['cf']),
             Instr('c.flw',      Format_FCL,  '011 --- --- -- --- 00', fast_handler=True, tags=['load', "fload"], isa_tags=['cf']),
             RvcReserved('c.addi4spn.rsv',   '000 000 000 00 --- 00'),
             RvcReserved('c.addi16sp.rsv',   '011 000 010 00 000 01'),
@@ -1003,9 +1003,9 @@ class Rv64c(IsaSubset):
             Instr('c.ld',       Format_CLD, '011 --- --- -- --- 00', fast_handler=True, tags=["load"]),
             Instr('c.lw',       Format_CL,  '010 --- --- -- --- 00', fast_handler=True, tags=["load"]),
             Instr('c.fld',      Format_CFLD, '001 --- --- -- --- 00', fast_handler=True, tags=['load', "fload"]),
-            Instr('c.sw',       Format_CS,  '110 --- --- -- --- 00', fast_handler=True),
-            Instr('c.sd',       Format_CSD, '111 --- --- -- --- 00', fast_handler=True),
-            Instr('c.fsd',      Format_CFSD, '101 --- --- -- --- 00', fast_handler=True),
+            Instr('c.sw',       Format_CS,  '110 --- --- -- --- 00', fast_handler=True, tags=["store"]),
+            Instr('c.sd',       Format_CSD, '111 --- --- -- --- 00', fast_handler=True, tags=["store"]),
+            Instr('c.fsd',      Format_CFSD, '101 --- --- -- --- 00', fast_handler=True, tags=["store"]),
             Instr('c.nop',      Format_CI1, '000 000 000 00 000 01', fast_handler=True),
             Instr('c.addi',     Format_CI1, '000 --- --- -- --- 01', fast_handler=True),
             Instr('c.addiw',    Format_CI1, '001 --- --- -- --- 01', fast_handler=True),
@@ -1032,10 +1032,10 @@ class Rv64c(IsaSubset):
             Instr('c.ebreak',   Format_CR,  '100 100 000 00 000 10'),
             Instr('c.jalr',     Format_CR3, '100 1-- --- 00 000 10', tags=["branch"], fast_handler=True),
             Instr('c.add',      Format_CR,  '100 1-- --- -- --- 10', fast_handler=True),
-            Instr('c.swsp',     Format_CSS, '110 --- --- -- --- 10', fast_handler=True),
-            Instr('c.sdsp',     Format_DCSS, '111 --- --- -- --- 10', fast_handler=True),
+            Instr('c.swsp',     Format_CSS, '110 --- --- -- --- 10', fast_handler=True, tags=["store"]),
+            Instr('c.sdsp',     Format_DCSS, '111 --- --- -- --- 10', fast_handler=True, tags=["store"]),
             RvcReserved('c.jr.rsv',         '100 000 000 00 000 10'),
-            Instr('c.fsdsp',    Format_FCSSD, '101 --- --- -- --- 10', isa_tags=['cf']),
+            Instr('c.fsdsp',    Format_FCSSD, '101 --- --- -- --- 10', tags=["store"], isa_tags=['cf']),
             Instr('c.fldsp',    Format_FCI3D, '001 --- --- -- --- 10', tags=['load', "fload"], isa_tags=['cf']),
             RvcReserved('c.addi4spn.rsv',   '000 000 000 00 --- 00'),
             RvcReserved('c.addi16sp.rsv',   '011 000 010 00 000 01'),
@@ -1188,6 +1188,10 @@ class RiscvIsa(Isa):
             new_suffix = f'.new.{os.getpid()}'
             with open(f'{full_name}.cpp{new_suffix}', 'w') as isaFile:
                 with open(f'{full_name}.hpp{new_suffix}', 'w') as isaFileHeader:
+                    # The compiler force-includes this header, but older CMake
+                    # scanners do not see --include. Keep the instruction table
+                    # dependent on its implementation headers as well.
+                    isaFile.write(f'#include "{self.get_header()}"\n')
                     Isa.gen(self, isaFile, isaFileHeader)
 
             for ext in ['cpp', 'hpp']:
