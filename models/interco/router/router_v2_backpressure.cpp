@@ -552,6 +552,12 @@ void RouterBackpressure::retry_muxed(vp::Block *__this, int id, vp::IoRetryChann
             in->pending_req = nullptr;
             in->pending_mapping_id = -1;
             _this->forward(in, req, mapping_id, /*from_delayed=*/true);
+            // As in send_handler: once the input is free again, retry a master the
+            // one-pending rule denied meanwhile, which nothing else would wake.
+            if (in->pending_req == nullptr)
+            {
+                in->itf.retry();
+            }
         }
         else
         {
