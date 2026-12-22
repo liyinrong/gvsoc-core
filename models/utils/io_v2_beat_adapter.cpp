@@ -58,10 +58,12 @@ vp::IoReqStatus IoV2BeatAdapter::req_handler(vp::Block *__this, vp::IoReq *req)
         return vp::IO_REQ_GRANTED;
     }
 
-    // Reads and pass-through traffic share one downstream request port.
-    // Keep its denied owner stable until that owner's synchronous retry.
-    if (self->sub_read_denied || (self->denied_pass_req != nullptr &&
-                                  !(self->retrying_pass && self->denied_pass_req == req)))
+    // Pass-through traffic (writes and atomics) is the write channel; reads
+    // travel as sub-reads on the read channel. Each channel keeps its own
+    // denied owner until that owner's synchronous retry (io_v2 IoRetryChannel),
+    // so a denied read never holds writes back, nor a denied write reads.
+    if (self->denied_pass_req != nullptr &&
+        !(self->retrying_pass && self->denied_pass_req == req))
     {
         self->local_pass_denied = true;
         return vp::IO_REQ_DENIED;
@@ -288,7 +290,7 @@ void IoV2BeatAdapter::retry_handler(vp::Block *__this, vp::IoRetryChannel channe
         self->denied_read_req = nullptr;
         self->issue_sub_read(self->denied_job, req);
     }
-    else if (self->denied_pass_req != nullptr && channel != vp::IO_RETRY_READ)
+    if (self->denied_pass_req != nullptr && channel != vp::IO_RETRY_READ)
     {
         self->retrying_pass = true;
         self->in.retry(vp::IO_RETRY_WRITE);
@@ -305,8 +307,7 @@ void IoV2BeatAdapter::retry_handler(vp::Block *__this, vp::IoRetryChannel channe
 
 void IoV2BeatAdapter::retry_local_pass()
 {
-    if (this->local_pass_denied && !this->sub_read_denied && this->denied_pass_req == nullptr &&
-        !this->output_retry_active)
+    if (this->local_pass_denied && this->denied_pass_req == nullptr && !this->output_retry_active)
     {
         this->local_pass_denied = false;
         this->output_retry_active = true;
@@ -412,9 +413,8 @@ void IoV2BeatAdapter::issue_pending_sub_reads()
     {
         return;
     }
-    if (this->sub_read_denied || this->denied_pass_req != nullptr || this->local_pass_denied ||
-        this->output_retry_active || this->read_response_slots >= this->max_sub_outstanding ||
-        this->read_jobs.empty())
+    if (this->sub_read_denied || this->output_retry_active ||
+        this->read_response_slots >= this->max_sub_outstanding || this->read_jobs.empty())
     {
         return;
     }
@@ -791,8 +791,7 @@ void IoV2BeatAdapter::reschedule_fsm()
     }
     // A queued read sub-request that can still be issued (room in the
     // in-flight window and not held on back-pressure) wants the next cycle.
-    if (!this->read_jobs.empty() && !this->sub_read_denied && this->denied_pass_req == nullptr &&
-        !this->local_pass_denied && !this->output_retry_active &&
+    if (!this->read_jobs.empty() && !this->sub_read_denied && !this->output_retry_active &&
         this->read_response_slots < this->max_sub_outstanding)
     {
         next = std::min(next, now + 1);
