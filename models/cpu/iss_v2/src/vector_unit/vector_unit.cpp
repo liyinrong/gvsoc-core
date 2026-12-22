@@ -148,12 +148,18 @@ iss_reg_t Vu::fence_handler(Iss *iss, iss_insn_t *insn, iss_reg_t pc)
 }
 #endif
 
+void Vu::offload_push(int unit_class, int drain, std::function<void(int64_t)> started)
+{
+    ((VuCompute *)this->blocks[Vu::vfpu_id])->offload_push(unit_class, drain, std::move(started));
+}
+
 void Vu::reset(bool active)
 {
     if (active)
     {
         this->nb_pending_vaccess = 0;
         this->nb_pending_vstore = 0;
+        this->vfu_accepted = 0;
 #if defined(CONFIG_GVSOC_ISS_USE_SPATZ)
         this->vrf_cycle = -1;
         this->vrf_writes = this->vrf_previous_writes = 0;
@@ -376,6 +382,10 @@ void Vu::insn_enqueue(InsnEntry *entry, iss_reg_t (*handler)(Iss *, iss_insn_t *
            insn->addr, pending_insn->id, this->insns_out_deps[pending_insn->id]);
 
         VuBlock *block = this->blocks[block_id];
+        if (block_id == Vu::vfpu_id)
+        {
+            this->vfu_accepted++;
+        }
         if (this->stalled_insns.empty() && !block->is_full())
         {
             // Enqueue the instruction to the processing block

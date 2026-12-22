@@ -21,6 +21,7 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <queue>
 #include <cpu/iss_v2/include/types.hpp>
 #include <cpu/iss_v2/include/stats/insn_duration.hpp>
@@ -153,10 +154,20 @@ public:
     void reset(bool active) override;
     bool is_full() override;
     void enqueue_insn(PendingInsn *pending_insn) override;
-    bool busy() override { return !this->insns.empty() || !this->draining.empty(); }
+    bool busy() override { return !this->insns.empty() || !this->draining.empty() ||
+        !this->offloads.empty(); }
     int substate() override { return this->last_unit_class == 0 ? 1 : 0; }
     // The instruction waiting to start or executing, NULL if none.
     PendingInsn *head() { return this->insns.empty() ? nullptr : this->insns.front(); }
+
+    // Scalar operations a core offloads to this block (Snitch-Spatz M and F
+    // instructions, one element each) issue in order with the vector
+    // instructions: after those accepted before them have issued all their
+    // elements, at the earliest the cycle after their own accept, and on a
+    // datapath switch once the other unit has drained, as a vector
+    // instruction does. `started` gets the issue cycle; `drain` is how long
+    // the unit then counts as busy for a later switch.
+    void offload_push(int unit_class, int drain, std::function<void(int64_t)> started);
 
 private:
     // Handler for internal FSM
@@ -226,6 +237,20 @@ private:
     // Instruction already charged with the switch drain, so that it is
     // applied only once
     PendingInsn *switch_charged;
+    struct OffloadOp
+    {
+        uint64_t ticket;    // Vu::vfu_accepted at accept: the instructions ahead
+        int unit_class;
+        int drain;
+        int64_t accept;
+        std::function<void(int64_t)> started;
+    };
+    std::deque<OffloadOp> offloads;
+    // Instructions which issued all their elements (compared to the tickets)
+    uint64_t nb_issued;
+    // Issues the head offload if it is due; true if it took or holds this
+    // cycle's issue slot.
+    bool offload_issue(int64_t now);
 };
 
 class VuLsuPendingInsn
@@ -1148,6 +1173,11 @@ public:
     void insn_enqueue(InsnEntry *insn, iss_reg_t (*handler)(Iss *, iss_insn_t *, iss_reg_t));
     // Return true when queue if full and vu can not accept new instructions
     bool queue_is_full() { return this->queue_full.get(); }
+    // Spatz's controller holds an instruction its unit cannot take yet (its
+    // one-entry input buffer): it then refuses every offload behind it.
+    bool dispatch_buffer_held() { return !this->stalled_insns.empty(); }
+    // Vector instructions accepted for the VFU so far (offload tickets).
+    uint64_t vfu_accepted = 0;
     bool queue_is_empty() { return this->nb_pending_insn == 0; }
 
     // Activity observer (see VuObserver), NULL when nobody observes.
@@ -1155,6 +1185,8 @@ public:
     // Read-only views for observers.
     int pending_count() { return this->nb_pending_insn.get(); }
     VuBlock *get_block(int id) { return this->blocks[id]; }
+    // Offloads a scalar operation to the VFU (see VuCompute::offload_push).
+    void offload_push(int unit_class, int drain, std::function<void(int64_t)> started);
     // The block the oldest undispatched instruction waits for, -1 if none waits.
     int stalled_block();
     // Whether an instruction still waits for an older one's result.

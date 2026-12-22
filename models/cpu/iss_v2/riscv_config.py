@@ -105,6 +105,11 @@ class RiscvConfig(Config):
     hart_id: int = cfg_field(default=0, dump=True, desc=(
         "The core ID of the core simulated by the ISS."
     ))
+    scalar_offload: Annotated[bool, Runtime] = cfg_field(default=False, dump=True, desc=(
+        "True if the core's M and F instructions run in its attached vector unit (a "
+        "Snitch-Spatz core, as MemPool's mempool_cc gen_spatz), False in its own units. "
+        "Only cores with such a unit read it; a run-time field."
+    ))
     htif: bool = cfg_field(default=True, dump=True, desc=(
         "True if the ISS should start executing instructins immediately, False if it will start "
         "after the fetch_enable signal starts it."

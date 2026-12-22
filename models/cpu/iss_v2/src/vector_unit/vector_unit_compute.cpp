@@ -63,6 +63,8 @@ void VuCompute::reset(bool active)
         this->unit_busy_until[1] = 0;
         this->next_chunk_cycle = 0;
         this->switch_charged = nullptr;
+        this->nb_issued = 0;
+        this->offloads.clear();
     }
 }
 
@@ -183,10 +185,14 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
         }
     }
 
+    // An offloaded scalar operation accepted before the head instruction
+    // issues first, and takes the issue slot of its cycle.
+    bool offload_slot = _this->offload_issue(_this->vu.iss.clock.get_cycles());
+
     // Check if a new instruction can starts.
     // Take the first one from the queue and see if its timestamp has passed. This was set during
     // enqueue to make sure the instruction starts at best the cycle after.
-    if (_this->insns.size() != 0 &&
+    if (!offload_slot && _this->insns.size() != 0 &&
         _this->insns.front()->timestamp <= _this->vu.iss.clock.get_cycles() &&
         _this->next_chunk_cycle <= _this->vu.iss.clock.get_cycles())
     {
@@ -333,6 +339,7 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
                 // the chaining gate through pipeline_latency,
                 // commit_done_cycle and chain_release_cycle.
                 _this->insns.pop();
+                _this->nb_issued++;
                 pending_insn->commit_done_cycle = chunk_end;
                 // The extra latency of the instruction delays its results,
                 // so also the release of its scoreboard entry
@@ -355,10 +362,45 @@ void VuCompute::fsm_handler(vp::Block *__this, vp::ClockEvent *event)
     }
 
     // In case nothing is on-going, disable the FSM
-    if (_this->insns.size() == 0 && _this->draining.empty())
+    if (_this->insns.size() == 0 && _this->draining.empty() && _this->offloads.empty())
     {
         uint8_t zero = 0;
         _this->event_active.event(&zero);
         _this->fsm_event.disable();
     }
+}
+
+void VuCompute::offload_push(int unit_class, int drain, std::function<void(int64_t)> started)
+{
+    this->offloads.push_back({this->vu.vfu_accepted, unit_class, drain,
+        (int64_t)this->vu.iss.clock.get_cycles(), std::move(started)});
+    this->fsm_event.enable();
+}
+
+bool VuCompute::offload_issue(int64_t now)
+{
+    if (this->offloads.empty() || this->offloads.front().ticket > this->nb_issued)
+    {
+        return false;
+    }
+    OffloadOp &op = this->offloads.front();
+    int64_t start = op.accept + 1;
+    if (this->last_unit_class != -1 && op.unit_class != this->last_unit_class)
+    {
+        // One cycle more than a vector instruction's switch. RTL sp_mul_vload,
+        // mul behind vfadd m1 / m4 / m8 / 2x m8: accept to writeback 13 / 25 /
+        // 41 / 72; behind vadd m8 (no switch) 36.
+        start = std::max(start, this->unit_busy_until[this->last_unit_class] + 2);
+    }
+    if (start > now)
+    {
+        return true;
+    }
+    this->last_unit_class = op.unit_class;
+    this->unit_busy_until[op.unit_class] =
+        std::max(this->unit_busy_until[op.unit_class], now + op.drain);
+    std::function<void(int64_t)> started = std::move(op.started);
+    this->offloads.pop_front();
+    started(now);
+    return true;
 }
