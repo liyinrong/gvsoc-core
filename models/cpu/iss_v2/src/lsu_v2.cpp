@@ -204,6 +204,7 @@ bool LsuV2::data_req_phys(iss_insn_t *insn, iss_addr_t phys_addr, int size,
     if (this->io_req_denied || this->data_req(insn, phys_addr, size, opcode, is_signed, reg, reg2))
     {
         this->iss.exec.insn_stall();
+        this->iss.timing.event_ld_stall_account();
         return true;
     }
 
@@ -265,6 +266,7 @@ bool LsuV2::fence()
 
     this->pending_fence = true;
     this->iss.exec.insn_stall();
+        this->iss.timing.event_ld_stall_account();
     return true;
 }
 

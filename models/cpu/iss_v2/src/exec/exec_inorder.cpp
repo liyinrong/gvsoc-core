@@ -208,7 +208,13 @@ void ExecInOrder::exec_instr(vp::Block *__this, vp::ClockEvent *event)
         if (iss->timing.event_insn_issue_blocked(insn)) return;
 #endif
 
-        if (iss->regfile.scoreboard_insn_check(insn)) return;
+        if (iss->regfile.scoreboard_insn_check(insn))
+        {
+            // Held on a source register still marked busy: the RAW stall the
+            // LSU models by deferring its scoreboard release.
+            iss->timing.event_raw_stall_account();
+            return;
+        }
 
         iss->regfile.scoreboard_insn_start(insn);
 
@@ -360,7 +366,13 @@ void ExecInOrder::exec_instr_check_all(vp::Block *__this, vp::ClockEvent *event)
         if (iss->timing.event_insn_issue_blocked(insn)) return;
 #endif
 
-        if (iss->regfile.scoreboard_insn_check(insn)) return;
+        if (iss->regfile.scoreboard_insn_check(insn))
+        {
+            // Held on a source register still marked busy: the RAW stall the
+            // LSU models by deferring its scoreboard release.
+            iss->timing.event_raw_stall_account();
+            return;
+        }
 #endif
 
 #if defined(CONFIG_GVSOC_ISS_IRQ_AFTER_FETCH)

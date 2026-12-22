@@ -118,6 +118,11 @@ public:
     virtual inline void event_cycle_disable();
     virtual inline void event_instr_account();
     virtual inline void event_fetch_account();
+    // One pulse per cycle an instruction is re-executed because the memory
+    // path would not take, or had not finished, the access -- RTL's stall_lsu.
+    virtual inline void event_ld_stall_account();
+    // One pulse per cycle a dispatch is refused by the scoreboard -- stall_raw.
+    virtual inline void event_raw_stall_account();
     virtual inline void event_imiss_account(int incr);
     virtual inline void event_imiss_start();
     virtual inline void event_imiss_stop();
@@ -212,6 +217,11 @@ protected:
     vp::Event event_instr;
     vp::Event event_fetch;
     vp::Event event_ld_stall;
+    // A dependent instruction held at dispatch because a source register's
+    // scoreboard bit is still set -- RTL's stall_raw. Distinct from
+    // event_ld_stall: that one is the LSU refusing the *issuing* instruction's
+    // own access, this one is a *later* instruction waiting for a result.
+    vp::Event event_raw_stall;
     vp::Event event_jmp_stall;
     vp::Event event_imiss;
     vp::Event event_ld;
@@ -230,6 +240,8 @@ protected:
     vp::StatScalar stat_instr;
     vp::StatScalar stat_fetch;
     vp::StatScalar stat_imiss;
+    vp::StatScalar stat_ld_stall;
+    vp::StatScalar stat_raw_stall;
     vp::StatScalar stat_ld;
     vp::StatScalar stat_st;
     vp::StatScalar stat_jump;
